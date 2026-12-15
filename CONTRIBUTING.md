@@ -30,6 +30,8 @@ PR 模板（`.github/pull_request_template.md`）里的检查项都要过：
 
 合并方式：默认 squash merge；保留有意义的多提交历史时用 merge commit。
 
+发布新版本（版本号、CHANGELOG、打 tag、镜像发布）的步骤见 [docs/release.md](docs/release.md)。
+
 ## 数据贡献
 
 数据会随仓库分发，来源必须可追溯、许可允许再分发。提交前对照 [docs/data-sources.md](docs/data-sources.md)：
