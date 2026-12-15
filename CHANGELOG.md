@@ -4,11 +4,25 @@
 
 ## [未发布]
 
-### 修复
-- README 架构图：子图标题含全角括号导致 GitHub 上 Mermaid 渲染失败，改为 ASCII 子图 id + 带引号的标签。
+## [0.1.1] - 2026-12-15
+
+首次发布 Docker 镜像。数据文件 `SCHEMA_VERSION` 未变，0.1.0 建的数据文件可以继续使用。
+
+### 新增
+- 发布流水线 `.github/workflows/release.yml`：推送 `vX.Y.Z` tag 后，在 amd64、arm64 原生机器上分别构建并冒烟测试，发布多架构镜像到 Docker Hub（`X.Y.Z`、`X.Y`、`latest` 和单架构 `X.Y.Z-amd64` / `X.Y.Z-arm64`），可选同步到国内镜像仓库，并创建 GitHub Release。配置方法见 `docs/release.md`。
+- `scripts/release_check.py` 校验版本号、CHANGELOG、docker-compose、README 是否一致；`scripts/docker_smoke.sh` 做镜像冒烟测试。
+- CI 在 amd64、arm64 两种机器上构建镜像并跑冒烟测试。
 
 ### 变更
+- 镜像依赖按 `requirements.txt` 锁定版本并校验哈希，基础镜像固定为 `python:3.12-slim-trixie` 的 digest；同一版本重建结果一致。依赖变化后用 `make lock` 重新生成。
+- 镜像内附带 `LICENSE`、`NOTICE`，并带 OCI 标签（来源、许可、版本、提交）。
+- 镜像以数字 UID 运行（`USER 10001`），兼容 K8s 的 `runAsNonRoot`。
+- 版本号只在 `src/cngeocoder/__init__.py` 维护，`pyproject.toml` 动态读取。
+- `docker-compose.yml` 默认拉取已发布的镜像，可用 `CNGEOCODER_IMAGE`、`CNGEOCODER_TAG` 指定仓库和版本。
 - `pyproject.toml` 补充 keywords、classifiers、项目链接。
+
+### 修复
+- README 架构图：子图标题含全角括号导致 GitHub 上 Mermaid 渲染失败，改为 ASCII 子图 id + 带引号的标签。
 
 ## [0.1.0] - 2026-10-23
 

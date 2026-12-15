@@ -1,0 +1,227 @@
+name: Release
+
+# 推送 vX.Y.Z tag 时发布镜像：
+#   1. check：校验 tag 与版本号、CHANGELOG 一致，跑 lint、测试和评测卡口；
+#   2. image：amd64、arm64 各在原生机器上构建，冒烟测试通过后推送 X.Y.Z-amd64 / X.Y.Z-arm64；
+#   3. publish：合并成多架构镜像 X.Y.Z、X.Y、latest（预发布版只打 X.Y.Z-xxx），同步到国内仓库，
+#      创建 GitHub Release，更新 Docker Hub 说明。
+# 仓库变量与密钥的配置见 docs/release.md。失败后修好配置，在 Actions 页面 Re-run 即可，每一步都可重复执行。
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Docker Hub 仓库；命名空间不是 geoverse 时设置仓库变量 DOCKERHUB_IMAGE
+  DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'geoverse/cngeocoder' }}
+  # 国内仓库，例如 registry.cn-hangzhou.aliyuncs.com/<命名空间>/cngeocoder；不设置则跳过同步
+  CN_IMAGE: ${{ vars.CN_IMAGE }}
+
+jobs:
+  check:
+    name: 版本校验 · 测试
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tags: ${{ steps.version.outputs.tags }}
+      created: ${{ steps.version.outputs.created }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: 检查发布配置
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          CN_REGISTRY_USERNAME: ${{ vars.CN_REGISTRY_USERNAME }}
+          CN_REGISTRY_PASSWORD: ${{ secrets.CN_REGISTRY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$DOCKERHUB_USERNAME" ] || missing="$missing 变量DOCKERHUB_USERNAME"
+          [ -n "$DOCKERHUB_TOKEN" ] || missing="$missing 密钥DOCKERHUB_TOKEN"
+          if [ -n "$CN_IMAGE" ]; then
+            [ -n "$CN_REGISTRY_USERNAME" ] || missing="$missing 变量CN_REGISTRY_USERNAME"
+            [ -n "$CN_REGISTRY_PASSWORD" ] || missing="$missing 密钥CN_REGISTRY_PASSWORD"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::缺少发布配置:$missing（配置方法见 docs/release.md）"
+            exit 1
+          fi
+          echo "Docker Hub: $DOCKERHUB_IMAGE；国内仓库: ${CN_IMAGE:-未配置，跳过}"
+      - name: 版本校验
+        id: version
+        run: |
+          python scripts/release_check.py --tag "$GITHUB_REF_NAME"
+          {
+            echo "version=$(python scripts/release_check.py --print-version)"
+            echo "tags=$(python scripts/release_check.py --image-tags)"
+            echo "created=$(git log -1 --format=%cI)"
+          } >> "$GITHUB_OUTPUT"
+      - name: 安装（锁定版本的运行依赖 + 开发依赖）
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -e ".[dev]"
+      - name: Lint · 测试 · 评测卡口
+        run: |
+          python -m ruff check src tests scripts
+          python -m pytest -q
+          make data
+          make eval
+
+  image:
+    name: 镜像 · ${{ matrix.arch }}
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: 构建
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: cngeocoder:smoke
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.check.outputs.created }}
+      - name: 冒烟测试
+        run: scripts/docker_smoke.sh cngeocoder:smoke "$VERSION"
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: 推送 ${{ env.VERSION }}-${{ matrix.arch }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.check.outputs.created }}
+          # 与上一步命中同一份构建缓存，推送的就是刚测过的镜像。
+          # 用 Docker manifest 格式、不附带 attestation，旧版 Docker（信创环境常见 18.09）和老版本 Harbor 都能识别。
+          outputs: type=image,name=${{ env.DOCKERHUB_IMAGE }}:${{ env.VERSION }}-${{ matrix.arch }},push=true,oci-mediatypes=false
+
+  publish:
+    name: 多架构镜像 · 国内同步 · Release
+    needs: [check, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write  # 创建 GitHub Release
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAGS: ${{ needs.check.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: 合并多架构镜像（${{ env.TAGS }}）
+        run: |
+          args=()
+          for t in $TAGS; do args+=(--tag "$DOCKERHUB_IMAGE:$t"); done
+          docker buildx imagetools create "${args[@]}" \
+            "$DOCKERHUB_IMAGE:$VERSION-amd64" "$DOCKERHUB_IMAGE:$VERSION-arm64"
+          docker buildx imagetools inspect "$DOCKERHUB_IMAGE:$VERSION"
+
+      - name: 国内仓库地址
+        if: env.CN_IMAGE != ''
+        run: echo "CN_REGISTRY=${CN_IMAGE%%/*}" >> "$GITHUB_ENV"
+      - name: 登录国内仓库
+        if: env.CN_IMAGE != ''
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.CN_REGISTRY }}
+          username: ${{ vars.CN_REGISTRY_USERNAME }}
+          password: ${{ secrets.CN_REGISTRY_PASSWORD }}
+      - name: 同步到国内仓库
+        if: env.CN_IMAGE != ''
+        run: |
+          # 先原样复制单架构镜像，再复制多架构清单：两边 digest 完全一致，不重新构建
+          for a in amd64 arm64; do
+            docker buildx imagetools create --prefer-index=false \
+              --tag "$CN_IMAGE:$VERSION-$a" "$DOCKERHUB_IMAGE:$VERSION-$a"
+          done
+          args=()
+          for t in $TAGS; do args+=(--tag "$CN_IMAGE:$t"); done
+          docker buildx imagetools create "${args[@]}" "$DOCKERHUB_IMAGE:$VERSION"
+          # 逐个比对 digest，确认国内仓库的 tag 都指向同一份镜像
+          for t in $TAGS "$VERSION-amd64" "$VERSION-arm64"; do
+            src=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$DOCKERHUB_IMAGE:$t")
+            dst=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$CN_IMAGE:$t")
+            if [ "$src" != "$dst" ]; then
+              echo "::error::$CN_IMAGE:$t 的 digest 与 Docker Hub 不一致（$dst ≠ $src）"
+              exit 1
+            fi
+            echo "✓ $t $dst"
+          done
+
+      - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release_check.py --tag "$GITHUB_REF_NAME" --notes notes.md
+          {
+            echo
+            echo "## 镜像"
+            echo
+            echo "支持 linux/amd64（含海光、兆芯）与 linux/arm64（鲲鹏、飞腾）。"
+            echo
+            echo '```bash'
+            echo "docker pull $DOCKERHUB_IMAGE:$VERSION"
+            if [ -n "$CN_IMAGE" ]; then
+              echo "docker pull $CN_IMAGE:$VERSION    # 国内网络"
+            fi
+            echo '```'
+            echo
+            echo "单架构 tag：\`$VERSION-amd64\`、\`$VERSION-arm64\`，用于离线导出或不支持多架构清单的旧版 Docker。"
+            echo "镜像内数据文件含 ODbL 许可的区划中心点，许可与署名见镜像内 /app/NOTICE。"
+          } >> notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
+          else
+            flags=()
+            case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes-file notes.md "${flags[@]}"
+          fi
+
+      - name: 更新 Docker Hub 说明
+        # 预发布版不改说明。令牌需要 Read & Write & Delete 权限；失败不影响已发布的镜像，只给出警告。
+        if: ${{ !contains(env.VERSION, '-') }}
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKERHUB_IMAGE }}
+          short-description: "中国地址地理编码：地址解析、正逆向地理编码、坐标转换 (amd64/arm64)"
+          readme-filepath: docs/dockerhub.md

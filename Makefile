@@ -2,8 +2,10 @@ PY ?= python3
 DB ?= var/geocoder.db
 PLACES ?= data/sample/places.csv
 ROADS ?= data/sample/roads.geojson
+VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' src/cngeocoder/__init__.py)
+IMAGE ?= geoverse/cngeocoder
 
-.PHONY: install test lint data sources serve eval bench docker
+.PHONY: install test lint data sources serve eval bench lock release-check docker docker-smoke
 
 install:
 	$(PY) -m pip install -e ".[dev]"
@@ -36,5 +38,18 @@ eval:
 bench:
 	$(PY) scripts/bench.py --n 1000000 --queries 5000
 
+# 重新生成镜像用的锁定依赖（带哈希）。改了 pyproject.toml 的 dependencies 后执行；需要 uv（pip install uv）。
+# 锁定环境是 Python 3.12 / Linux，与 Dockerfile 的基础镜像一致；amd64 与 arm64 解析结果相同。
+lock:
+	uv pip compile pyproject.toml --python-version 3.12 --python-platform x86_64-unknown-linux-gnu \
+		--generate-hashes --custom-compile-command "make lock" -o requirements.txt
+
+# 版本号、CHANGELOG、docker-compose、README 是否一致（发布时加 TAG=vX.Y.Z 校验 tag）
+release-check:
+	$(PY) scripts/release_check.py $(if $(TAG),--tag $(TAG),)
+
 docker:
-	docker build -t geoverse/cngeocoder:0.1.0 .
+	docker build -t $(IMAGE):$(VERSION) .
+
+docker-smoke: docker
+	scripts/docker_smoke.sh $(IMAGE):$(VERSION) $(VERSION)

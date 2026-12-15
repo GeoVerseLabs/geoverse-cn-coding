@@ -91,26 +91,38 @@ cngeocoder parse "广东深圳南山科技园腾讯滨海大厦" "上海市徐�
 
 ### Docker
 
+镜像发布在 Docker Hub，支持 linux/amd64（含海光、兆芯）和 linux/arm64（鲲鹏、飞腾）：
+
 ```bash
-docker compose up -d --build
+docker run -d -p 8000:8000 geoverse/cngeocoder:0.1.1
 curl "http://127.0.0.1:8000/v1/geocode?address=北京朝阳望京SOHO T3 1201室&coordsys=gcj02"
 ```
 
-国内构建可替换基础镜像和 pip 源：
+| tag | 用途 |
+|---|---|
+| `0.1.1` | 固定版本，生产环境用这个 |
+| `0.1` / `latest` | 0.1.x 的最新版 / 最新正式版 |
+| `0.1.1-amd64`、`0.1.1-arm64` | 单架构，用于离线导出、不支持多架构清单的旧版 Docker |
 
-```bash
-docker build \
-  --build-arg BASE_IMAGE=<镜像加速地址>/library/python:3.12-slim \
-  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
-  -t geoverse/cngeocoder:0.1.0 .
-```
+国内网络拉不到 Docker Hub 时，换成 [Releases](https://github.com/GeoVerseLabs/geoverse-cn-coding/releases) 说明里的国内仓库地址，tag 相同；docker compose 用 `CNGEOCODER_IMAGE=<国内仓库地址> docker compose up -d`。
 
 镜像内预建了一份“全国区划 + 示例 POI”的数据文件。生产环境挂载自建的数据文件：
 
 ```bash
 docker run -d -p 8000:8000 -v $PWD/var:/data -e GEOCODER_DB=/data/geocoder.db \
-  -e WORKERS=4 -e TIANDITU_TK=<天地图 key> geoverse/cngeocoder:0.1.0
+  -e WORKERS=4 -e TIANDITU_TK=<天地图 key> geoverse/cngeocoder:0.1.1
 ```
+
+从源码构建用 `docker compose up -d --build` 或 `make docker`。国内构建可替换基础镜像和 pip 源，基础镜像保留 Dockerfile 里的 digest：
+
+```bash
+docker build \
+  --build-arg BASE_IMAGE=<镜像加速地址>/library/python:3.12-slim-trixie@sha256:<与 Dockerfile 相同> \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  -t geoverse/cngeocoder:0.1.1 .
+```
+
+镜像的发布流程、tag 规则和国内仓库同步见 [docs/release.md](docs/release.md)。
 
 ## API
 

@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cngeocoder"
-version = "0.1.0"
+# 版本号只在 src/cngeocoder/__init__.py 维护一处
+dynamic = ["version"]
 description = "面向中国地址的轻量地理编码服务：地址解析、正向/逆向地理编码、坐标系转换"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -48,6 +49,9 @@ cngeocoder = "cngeocoder.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "cngeocoder.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
