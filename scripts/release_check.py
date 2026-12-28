@@ -7,7 +7,7 @@
 
 用法：
     python scripts/release_check.py                     # CI：只查一致性
-    python scripts/release_check.py --tag v0.1.1        # 发布：再查 tag 与日期
+    python scripts/release_check.py --tag v0.2.0        # 发布：再查 tag 与日期
     python scripts/release_check.py --print-version     # 输出版本号
     python scripts/release_check.py --image-tags        # 输出要打的镜像 tag（正式版含 X.Y 与 latest）
     python scripts/release_check.py --notes out.md      # 把 CHANGELOG 中该版本的小节写入文件
@@ -78,7 +78,7 @@ def check(version: str, tag: str | None) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--tag", help="发布用的 git tag，例如 v0.1.1")
+    ap.add_argument("--tag", help="发布用的 git tag，例如 v0.2.0")
     ap.add_argument("--print-version", action="store_true")
     ap.add_argument("--image-tags", action="store_true")
     ap.add_argument("--notes", metavar="FILE")

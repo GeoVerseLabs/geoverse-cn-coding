@@ -2,6 +2,7 @@
 
 面向中国地址的轻量地理编码服务：**地址结构化解析、正向地理编码、逆地理编码、坐标系转换**（WGS84 / GCJ-02 / BD-09 / CGCS2000）。
 一个 Python 进程 + 一个 SQLite 数据文件，不依赖 Elasticsearch、PostGIS、Redis，适合私有化和离线部署。
+内置 API Key 鉴权、数据管理界面 `/admin` 和 MCP 接入（`/mcp`），供 agent 查询与维护数据。
 
 源码与完整文档：<https://github.com/GeoVerseLabs/geoverse-cn-coding>
 
@@ -21,7 +22,7 @@ curl "http://127.0.0.1:8000/v1/reverse?location=116.4551,39.9087&coordsys=gcj02"
 
 | tag | 用途 |
 |---|---|
-| `X.Y.Z`，如 `0.1.1` | 固定版本，生产环境用这个 |
+| `X.Y.Z`，如 `0.2.0` | 固定版本，生产环境用这个 |
 | `X.Y` / `latest` | 该小版本的最新版 / 最新正式版 |
 | `X.Y.Z-amd64`、`X.Y.Z-arm64` | 单架构，用于离线导出、不支持多架构清单的旧版 Docker |
 
@@ -45,14 +46,36 @@ docker run -d -p 8000:8000 -v $PWD/var:/data -e GEOCODER_DB=/data/geocoder.db \
 | `WORKERS` | 2 | worker 数，建议等于 CPU 核数，每个约 100 MB 内存 |
 | `TIANDITU_TK` | 空 | 天地图 key，填写后低置信度结果走天地图兜底 |
 | `GEOCODER_CACHE_SIZE` | 20000 | 进程内缓存条数 |
+| `GEOCODER_API_KEYS` | 空 | API Key（`名称:角色:sha256:哈希`，逗号分隔）；配置后默认所有接口都要带密钥 |
+| `GEOCODER_API_KEYS_FILE` | 空 | 密钥文件（JSON），可按密钥配限流、数据范围，约 5 秒热加载 |
+| `GEOCODER_EDITABLE` | 0 | 允许通过 `/admin`、管理 API、MCP 在线编辑数据；数据文件须在可写卷上 |
 
 完整清单见 [README 配置一节](https://github.com/GeoVerseLabs/geoverse-cn-coding#配置)，部署与运维见 [deployment.md](https://github.com/GeoVerseLabs/geoverse-cn-coding/blob/main/docs/deployment.md)。
 
+## 鉴权与在线编辑
+
+**生产环境务必配置 API Key**：没有配置密钥时查询与反馈接口是开放的。密钥用镜像自带的命令生成，配置里只放哈希：
+
+```bash
+docker run --rm geoverse/cngeocoder:latest cngeocoder keygen --name ops --role admin
+```
+
+在线编辑需要把数据文件放在可写卷上，镜像内置的数据文件是只读的。用命名卷最简单（新卷自动属于 UID 10001）；用宿主机目录时先 `chown 10001` 该目录：
+
+```bash
+docker volume create cngeocoder-data
+docker run --rm -v cngeocoder-data:/data geoverse/cngeocoder:latest cp /app/build/geocoder.db /data/   # 或放入自建的数据文件
+docker run -d -p 8000:8000 -v cngeocoder-data:/data -e GEOCODER_DB=/data/geocoder.db \
+  -e GEOCODER_EDITABLE=1 -e GEOCODER_API_KEYS="ops:admin:sha256:<哈希>" geoverse/cngeocoder:latest
+```
+
+然后用 admin 密钥登录 `http://127.0.0.1:8000/admin`。角色、数据范围、限流见 [auth.md](https://github.com/GeoVerseLabs/geoverse-cn-coding/blob/main/docs/auth.md)，在线编辑与重建见 [admin.md](https://github.com/GeoVerseLabs/geoverse-cn-coding/blob/main/docs/admin.md)，MCP 接入见 [mcp.md](https://github.com/GeoVerseLabs/geoverse-cn-coding/blob/main/docs/mcp.md)。
+
 ## 运行说明
 
-- 以 UID 10001（非 root）运行，监听 8000 端口；镜像自带 `HEALTHCHECK`，K8s 下请把存活、就绪探针配置为 `GET /health`。
-- 服务本身不带鉴权，对外暴露时放在网关之后。
-- 数据文件以只读方式打开，替换数据文件后重启容器生效。
+- 以 UID 10001（非 root）运行，监听 8000 端口；镜像自带 `HEALTHCHECK`，K8s 下请把存活、就绪探针配置为 `GET /health`（该接口始终不需要密钥）。
+- 对公网暴露时仍建议放在网关之后，由网关做 TLS 与访问控制。
+- 数据文件默认以只读方式打开，替换数据文件后重启容器生效；数据文件表结构随版本变化时需要用新版本重新建库，见 [CHANGELOG](https://github.com/GeoVerseLabs/geoverse-cn-coding/blob/main/CHANGELOG.md)。
 
 ## 许可
 

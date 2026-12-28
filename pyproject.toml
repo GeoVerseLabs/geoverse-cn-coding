@@ -53,6 +53,9 @@ where = ["src"]
 [tool.setuptools.dynamic]
 version = { attr = "cngeocoder.__version__" }
 
+[tool.setuptools.package-data]
+cngeocoder = ["static/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
