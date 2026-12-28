@@ -10,5 +10,7 @@
 | [admin.md](admin.md) | 数据管理：管理界面、管理 API、在线编辑规则、变更记录与重建 |
 | [auth.md](auth.md) | 鉴权：请求鉴权流程、角色、密钥配置、限流 |
 | [mcp.md](mcp.md) | MCP 接入：HTTP / stdio、工具列表、agent 维护约定 |
+| [release.md](release.md) | 镜像发布：流水线、Docker Hub 与国内仓库配置、发布步骤、依赖与基础镜像升级 |
+| [dockerhub.md](dockerhub.md) | Docker Hub 仓库页面内容（发布时自动同步） |
 
 仓库根目录：[README](../README.md)（快速开始、API）、[CONTRIBUTING](../CONTRIBUTING.md)（开发与 PR 规范）、[CHANGELOG](../CHANGELOG.md)、[SECURITY](../SECURITY.md)、[data/README](../data/README.md)（内置数据出处）。

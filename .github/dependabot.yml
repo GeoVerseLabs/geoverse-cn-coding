@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # requirements.txt 锁定了全部传递依赖；小版本和补丁升级合并成一个 PR，大版本单独提
+    groups:
+      python-deps:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

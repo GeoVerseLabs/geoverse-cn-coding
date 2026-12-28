@@ -6,9 +6,20 @@
 
 | 形态 | 做法 | 适用 |
 |---|---|---|
-| 单机 Docker | `docker compose up -d --build` | 试用、内网单节点 |
+| 单机 Docker | `docker compose up -d`（拉取已发布镜像；`--build` 从源码构建） | 试用、内网单节点 |
 | 多副本 | 同一镜像起多个容器，前面挂负载均衡；数据文件每台本地一份 | 生产 |
-| 私有化 / 离线 | `docker save` 导出镜像，连同 `geocoder.db` 拷到目标环境 `docker load` | 无外网环境 |
+| 私有化 / 离线 | 按目标机器架构拉取单架构 tag 后 `docker save` 导出，连同 `geocoder.db` 拷到目标环境 `docker load` | 无外网环境 |
+
+离线导出示例（目标是鲲鹏、飞腾等 arm64 机器时用 `-arm64`，海光、兆芯等 x86 机器用 `-amd64`）：
+
+```bash
+docker pull geoverse/cngeocoder:X.Y.Z-arm64
+docker save geoverse/cngeocoder:X.Y.Z-arm64 | gzip > cngeocoder-X.Y.Z-arm64.tar.gz
+# 目标机器上
+docker load < cngeocoder-X.Y.Z-arm64.tar.gz
+```
+
+镜像版本与 tag 规则见 [release.md](release.md)。
 
 资源参考（单线程实测见 README“性能”）：
 

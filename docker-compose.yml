@@ -1,12 +1,17 @@
-# 一键启动：docker compose up -d --build
+# 拉取已发布的镜像启动：docker compose up -d
+# 从源码构建再启动：    docker compose up -d --build
+# 国内网络拉不到 Docker Hub 时，换成 Release 说明里的国内仓库地址：
+#   CNGEOCODER_IMAGE=<国内仓库地址> docker compose up -d
 # 使用自有数据：先在宿主机执行 make data 生成 ./var/geocoder.db，再取消下面 volumes 和 GEOCODER_DB 的注释。
 services:
   geocoder:
+    image: ${CNGEOCODER_IMAGE:-geoverse/cngeocoder}:${CNGEOCODER_TAG:-0.2.0}
     build:
       context: .
+      # 只在 --build 时使用；未设置的变量不传入，沿用 Dockerfile 里的默认值
       args:
-        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
-    image: geoverse/cngeocoder:0.1.0
+        - BASE_IMAGE
+        - PIP_INDEX_URL
     ports:
       - "8000:8000"
     environment:
@@ -19,7 +24,8 @@ services:
       # GEOCODER_FEEDBACK_LOG: /data/feedback.jsonl
       # 鉴权：cngeocoder keygen --name ops --role admin 生成，只填 sha256 哈希
       GEOCODER_API_KEYS: ${GEOCODER_API_KEYS:-}
-      # 在线编辑（管理界面 /admin、MCP 维护工具）：需要挂载可写的 /data 并使用其中的数据文件
+      # 在线编辑（管理界面 /admin、MCP 维护工具）：需要挂载可写的 /data 并使用其中的数据文件；
+      # 容器以 UID 10001 运行，宿主机目录先执行 sudo chown -R 10001 ./var
       # GEOCODER_EDITABLE: "1"
     # volumes:
     #   - ./var:/data
