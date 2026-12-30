@@ -14,13 +14,15 @@ def _dump(obj) -> None:
 
 
 def _engine(args, editable: bool | None = None):
-    from .engine import Engine, Settings
+    from .engine import Engine, Settings, seed_data
 
     s = Settings.from_env()
     if args.db:
         s.db_path = args.db
     if editable is not None:
         s.editable = editable
+    if s.editable:
+        seed_data(s.db_path)
     return Engine(s)
 
 
@@ -131,8 +133,13 @@ def cmd_eval(args) -> int:
 def cmd_serve(args) -> int:
     import uvicorn
 
+    from .engine import Settings, seed_data
+
     if args.db:
         os.environ["GEOCODER_DB"] = args.db
+    s = Settings.from_env()
+    if s.editable:
+        seed_data(s.db_path)
     uvicorn.run("cngeocoder.api:app_factory", factory=True, host=args.host, port=args.port,
                 workers=args.workers, log_level="info")
     return 0

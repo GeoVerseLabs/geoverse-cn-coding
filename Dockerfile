@@ -28,6 +28,17 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --index-url "${PIP_INDEX_URL}" --require-hashes -r requirements.txt
 
+# 一键导入公开地图数据要用 pyarrow 读 GeoParquet，删掉用不到的云存储、Flight 等组件后约 100 MB。
+# 不联网获取数据（只导入文件、数据包）的部署可以不装：--build-arg WITH_SOURCES=0
+ARG WITH_SOURCES=1
+COPY requirements-sources.txt ./
+RUN if [ "${WITH_SOURCES}" = 1 ]; then \
+        pip install --index-url "${PIP_INDEX_URL}" --require-hashes -r requirements-sources.txt \
+        && cd "$(python -c 'import os, pyarrow; print(os.path.dirname(pyarrow.__file__))')" \
+        && rm -rf tests include src *flight* *s3* *gcs* *azure* *orc* *_cpp_tests* \
+        && python -I -c 'import pyarrow.compute, pyarrow.parquet'; \
+    fi
+
 # 再装本项目；依赖已在上一层装好，这里不再解析依赖
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src ./src
@@ -35,8 +46,9 @@ RUN pip install --index-url "${PIP_INDEX_URL}" --no-deps . && useradd --system -
 
 # data/ 随镜像分发：许可见 /app/NOTICE 与 /app/data/README.md（centroids.csv 为 ODbL）
 COPY data ./data
-# 镜像内用“全国区划（含中心点、历史别名）+ 示例 POI”预建一份数据，开箱即可试用；
-# 生产环境把自建的 geocoder.db 挂载到 /data 并设置 GEOCODER_DB=/data/geocoder.db
+# 镜像内用“全国区划（含中心点、历史别名）+ 示例 POI”预建一份数据，开箱即可试用。
+# 要导入、维护数据时，把可写的数据卷挂到 /data，设置 GEOCODER_DB=/data/geocoder.db 和 GEOCODER_EDITABLE=1：
+# 数据卷是空的就自动放入这份内置数据（GEOCODER_SEED_DB）。自建的 geocoder.db 也放在 /data
 RUN cngeocoder build --admin-dir data/admin \
         --places data/sample/places.csv \
         --roads data/sample/roads.geojson \
@@ -44,6 +56,7 @@ RUN cngeocoder build --admin-dir data/admin \
     && mkdir -p /data && chown app /data
 
 ENV GEOCODER_DB=/app/build/geocoder.db \
+    GEOCODER_SEED_DB=/app/build/geocoder.db \
     WORKERS=2
 # 用数字 UID：K8s 开启 runAsNonRoot 时只能校验数字用户
 USER 10001

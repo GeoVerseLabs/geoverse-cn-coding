@@ -39,11 +39,15 @@ eval:
 bench:
 	$(PY) scripts/bench.py --n 1000000 --queries 5000
 
-# 重新生成镜像用的锁定依赖（带哈希）。改了 pyproject.toml 的 dependencies 后执行；需要 uv（pip install uv）。
+# 重新生成镜像用的锁定依赖（带哈希），requirements-sources.txt 另含一键导入公开数据要用的 pyarrow。
+# 改了 pyproject.toml 的 dependencies 或 sources 后执行；需要 uv（pip install uv）。
 # 锁定环境是 Python 3.12 / Linux，与 Dockerfile 的基础镜像一致；amd64 与 arm64 解析结果相同。
 lock:
 	uv pip compile pyproject.toml --python-version 3.12 --python-platform x86_64-unknown-linux-gnu \
 		--generate-hashes --custom-compile-command "make lock" -o requirements.txt
+	uv pip compile pyproject.toml --extra sources -c requirements.txt --python-version 3.12 \
+		--python-platform x86_64-unknown-linux-gnu --generate-hashes --custom-compile-command "make lock" \
+		-o requirements-sources.txt
 
 # 版本号、CHANGELOG、docker-compose、README 是否一致（发布时加 TAG=vX.Y.Z 校验 tag）
 release-check:

@@ -2,7 +2,9 @@
 # 从源码构建再启动：    docker compose up -d --build
 # 国内网络拉不到 Docker Hub 时，换成 Release 说明里的国内仓库地址：
 #   CNGEOCODER_IMAGE=<国内仓库地址> docker compose up -d
-# 使用自有数据：先在宿主机执行 make data 生成 ./var/geocoder.db，再取消下面 volumes 和 GEOCODER_DB 的注释。
+# 导入数据（管理界面 /admin、命令行）：取消下面 GEOCODER_DB、GEOCODER_EDITABLE 和 volumes 的注释，
+# 并在 GEOCODER_API_KEYS 里配置一个 admin 密钥。数据卷是空的时会自动放入镜像内置的数据。
+#   docker compose exec geocoder cngeocoder import --region 深圳市
 services:
   geocoder:
     image: ${CNGEOCODER_IMAGE:-geoverse/cngeocoder}:${CNGEOCODER_TAG:-0.2.0}
@@ -12,6 +14,7 @@ services:
       args:
         - BASE_IMAGE
         - PIP_INDEX_URL
+        - WITH_SOURCES                  # 填 0 则不带一键导入公开数据的组件，镜像小约 100 MB
     ports:
       - "8000:8000"
     environment:
@@ -20,13 +23,13 @@ services:
       TIANDITU_DAILY_QUOTA: "10000"
       GEOCODER_MIN_CONFIDENCE: "0.6"
       # GEOCODER_DB: /data/geocoder.db
+      # GEOCODER_EDITABLE: "1"          # 在线编辑与导入：管理界面 /admin、管理 API、MCP 维护工具
       # GEOCODER_REVIEW_LOG: /data/review.jsonl
       # GEOCODER_FEEDBACK_LOG: /data/feedback.jsonl
       # 鉴权：cngeocoder keygen --name ops --role admin 生成，只填 sha256 哈希
       GEOCODER_API_KEYS: ${GEOCODER_API_KEYS:-}
-      # 在线编辑（管理界面 /admin、MCP 维护工具）：需要挂载可写的 /data 并使用其中的数据文件；
-      # 容器以 UID 10001 运行，宿主机目录先执行 sudo chown -R 10001 ./var
-      # GEOCODER_EDITABLE: "1"
     # volumes:
-    #   - ./var:/data
+    #   - geocoder-data:/data           # 或宿主机目录 ./var:/data，先执行 sudo chown -R 10001 ./var（容器以 UID 10001 运行）
     restart: unless-stopped
+volumes:
+  geocoder-data:

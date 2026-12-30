@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -81,6 +83,33 @@ class Settings:
         )
 
 
+def seed_data(path: str) -> None:
+    """数据文件还不存在时，放入 GEOCODER_SEED_DB 指定的那份（镜像内置的数据）：挂上空的数据卷就能启动和导入。
+
+    只在要写数据时调用（在线编辑、命令行导入）。只读服务找不到数据文件多半是路径或挂载写错了，应当报错。
+    """
+    seed = os.environ.get("GEOCODER_SEED_DB")
+    if not seed or os.path.exists(path) or not os.path.exists(seed):
+        return
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(folder, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".seed-", dir=folder)
+        os.close(fd)
+        try:
+            shutil.copyfile(seed, tmp)
+            os.chmod(tmp, 0o644)
+            if not os.path.exists(path):  # 复制期间别的进程可能已经放好
+                os.rename(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError as e:
+        raise ValueError(f"无法在 {folder} 创建数据文件：{e.strerror}。这个目录要允许当前用户写入"
+                         f"（容器以 UID 10001 运行，挂载宿主机目录时先执行 chown -R 10001）") from e
+    log.warning("数据文件 %s 不存在，已放入内置数据（全国区划和示例地点）", path)
+
+
 @dataclass
 class _Loaded:
     """从一个数据文件加载出来的全部对象。替换数据时整体换掉，正在处理的请求继续用手里的旧对象。"""
@@ -100,7 +129,8 @@ class Engine:
     def __init__(self, settings: Settings):
         self.settings = settings
         if not os.path.exists(settings.db_path):
-            raise FileNotFoundError(f"数据文件不存在: {settings.db_path}（先运行 cngeocoder build）")
+            raise FileNotFoundError(f"数据文件不存在: {settings.db_path}。检查 GEOCODER_DB 和数据卷挂载；"
+                                    "还没有数据文件时先运行 cngeocoder build")
         self.fallback = TiandituGeocoder(settings.tianditu_tk, base_url=settings.tianditu_url,
                                          daily_quota=settings.tianditu_daily_quota) if settings.tianditu_tk else None
         self._data = self._load()

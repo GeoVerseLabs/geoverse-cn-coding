@@ -71,10 +71,12 @@ def add_commands(sub) -> None:
 
 
 # ---------------------------------------------------------------------- 公用
-def _db_path(args) -> str:
-    from .engine import Settings
+def _db_path(args, seed: bool = False) -> str:
+    from .engine import Settings, seed_data
 
     path = args.db or Settings.from_env().db_path
+    if seed:
+        seed_data(path)
     if not os.path.exists(path):
         raise EditError(f"数据文件不存在: {path}（先运行 cngeocoder build，或用 --db 指定）")
     return path
@@ -212,9 +214,9 @@ def cmd_import(args) -> int:
     from .importer import import_pack
     from .sources.pack import is_pack
 
-    path = _db_path(args)
     if args.file and args.region or not (args.file or args.region or args.sources):
         raise EditError("请给出要导入的文件，或者用 --region 指定地区一键导入公开数据（二选一）")
+    path = _db_path(args, seed=True)
     progress = Progress()
     try:
         if args.file is None:
