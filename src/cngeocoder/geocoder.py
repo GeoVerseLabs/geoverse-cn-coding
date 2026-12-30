@@ -66,6 +66,7 @@ _CN_NUM = re.compile(r"[一二三四五六七八九十]")
 _CONTEXT_RADIUS = 2000  # 名称前多写的片区名（车公庙天安数码城），附近这么远以内确有同名地点才算印证（米）
 _SAME_PLACE = 2000  # 同名结果相距这么远以上，视为不同的地方（米）
 _ZONE_MARGIN = 0.02  # 开发区边界画得不准，外扩约 2 公里（度）
+_FAR_TOWN = 10000  # 离所写乡镇的中心超过这么远，又在别的乡镇，视为矛盾（米）。真实数据里 98% 的地点离自己的乡镇中心更近
 # 互为备选的精度：同名的地点、同名同号的门牌、同名的道路、同名道路的交叉口
 _RIVALS = {"poi": ("poi", "door", "community"), "community": ("poi", "door", "community"),
            "door": ("door", "interpolated", "poi"), "interpolated": ("door", "interpolated"),
@@ -293,8 +294,15 @@ class Geocoder:
         texts = [text]
         if p.whole_name and p.whole_name != text:
             texts.append(p.whole_name)
-        expr = match_expr("|".join(reversed(texts)), drop=self.common)
-        if not expr:
+        wanted = ["|".join(reversed(texts))]
+        if p.whole_name and p.whole_name.startswith(text):
+            # “工体北门”放在一起查，几十个“某某北门公交站”会把只对上“工体”的体育场挤出前 40，去掉子位置再查一次
+            wanted.append(text)
+        hits: dict[int, Place] = {}
+        for expr in filter(None, (match_expr(t, drop=self.common) for t in wanted)):
+            for r, _bm25 in self.store.search(expr, region=region, limit=40):
+                hits.setdefault(r.id, r)
+        if not hits:
             return []
         if p.chain is not None and p.chain.matched and p.chain.end + len(text) <= len(p.normalized) + 2:
             # 行政区简称可能是 POI 名称的一部分（“上海中心大厦”被切成 上海 + 中心大厦，“深圳市民中心”被切成
@@ -304,14 +312,17 @@ class Geocoder:
             if form[-1] in "市区县":
                 texts.append(form[-1] + texts[-2])
         names = self._name_matcher(texts, p)
+        given = tuple(x for x in (p.road, p.community) if x)
         out = []
-        for r, _bm25 in self.store.search(expr, region=region, limit=40):
+        for r in hits.values():
             if r.kind == "road" or not r.name:
                 continue
             sim, how, partial = names(r)
             if sim < 0.5:
                 continue
             score = base * sim
+            if sim > 0.9 and any(n.startswith(given) for n in r.names):
+                score += 0.03  # 名称里就带着写明的路名（长安路红旗小区），比只有后半截相同的（别处的红旗小区）可信
             if p.road and r.road == p.road:
                 score += 0.05
                 if p.road_no and _no_core(r.road_no) == _no_core(p.road_no):
@@ -528,8 +539,17 @@ class Geocoder:
 
     @staticmethod
     def _town_bonus(p: ParsedAddress, r: Place) -> float:
+        """写明了乡镇街道的：就在其中的加一点分；在别的乡镇而且离得很远的，多半只是重名，降到需要确认。
+
+        离得近的不扣分，乡镇街道常有写错和调整；道路会跨好几个乡镇，也不扣。
+        """
         t = p.town
-        return 0.02 if t is not None and r.adcode and r.adcode.startswith(t.code) else 0.0
+        if t is None or not r.adcode:
+            return 0.0
+        if r.adcode.startswith(t.code):
+            return 0.02
+        elsewhere = r.kind != "road" and len(r.adcode) > 6 and t.lng is not None
+        return -0.4 if elsewhere and haversine(t.lng, t.lat, r.lng, r.lat) > _FAR_TOWN else 0.0
 
     @staticmethod
     def _dedupe(cands: list[Candidate]) -> list[Candidate]:

@@ -356,7 +356,7 @@ def _known(s: ImportSession, d: dict, pack: Pack, radius: float, rank: int) -> K
     lower = tuple(f"overture-{x.key}-" for i, x in enumerate(AUTO) if i >= rank and x.regional)
     known = KnownNames(s.db, tuple(d["bbox"]), radius, lower)
     if d["source"] == "pois":
-        known.settle("overture-landmarks-", (r.get("name") for r in pack.rows(d)))
+        known.settle(pack.rows(d), weaker="overture-buildings-")
     return known
 
 

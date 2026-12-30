@@ -319,17 +319,14 @@ class AddressParser:
         return p
 
     def _resolve_town(self, chain: AdminChain | None, name: str) -> Admin | None:
-        if chain is None:
-            return None
-        district = chain.get(LEVEL_DISTRICT)
+        district = chain.get(LEVEL_DISTRICT) if chain is not None else None
         if district is None:
             return None
-        for code in self.admin.children.get(district.code, ()):
-            a = self.admin.by_code[code]
-            if a.name == name or a.name == name + "办事处" or a.name.removesuffix("办事处") == name:
-                return a
-            if name.endswith("街道") and a.name == name[:-2] + "地区办事处":
-                return a
+        for form in (name, name.removesuffix("街道") + "地区"):  # 名录里叫“东坝地区”的，也有人写东坝街道
+            for code, _ in self.admin.forms.get(form, ()):
+                a = self.admin.by_code[code]
+                if a.level == LEVEL_TOWN and a.parent == district.code:
+                    return a
         return None
 
     def _split_road(self, s: str, m: re.Match[str]) -> tuple[int, str]:

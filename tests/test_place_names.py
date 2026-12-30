@@ -46,3 +46,17 @@ def test_same_named_town_elsewhere_does_not_win(parser, text, code):
 ])
 def test_short_name_shared_by_city_and_county(parser, text, code):
     assert _admin(parser, text) == code
+
+
+@pytest.mark.parametrize(("text", "code", "road", "poi"), [
+    # 名录里叫“四季青地区”，地址和地图里多写镇、乡、街道
+    ("北京市海淀区四季青镇杏石口路", "110108027", "杏石口路", None), ("朝阳区来广营乡", "110105032", None, None),
+    ("北京市朝阳区东坝街道", "110105039", None, None), ("北安市兆麟街道", "231181001", None, None),
+    # 本身就以镇、乡结尾的：杨镇地区、良乡地区
+    ("北京市顺义区杨镇", "110113006", None, None), ("北京市房山区良乡镇良乡东路", "110111008", "良乡东路", None),
+    ("房山良乡", "110111008", None, None), ("北京市房山区良乡东路", "110111", "良乡东路", None),
+    ("北京市顺义区杨镇大街", "110113", "杨镇大街", None), ("北京市房山区良乡大学城", "110111", None, "良乡大学城"),
+])
+def test_town_with_two_names(parser, text, code, road, poi):
+    p = parser.parse(text)
+    assert (p.chain.finest.code, p.road, p.poi) == (code, road, poi)

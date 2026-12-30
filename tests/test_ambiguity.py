@@ -33,7 +33,7 @@ def test_zone_names_follow_their_city(admin_index, text, code, rest):
     assert chain.finest.code == code and text[chain.end:] == rest
 
 
-@pytest.mark.parametrize("text", ["高新区科技路", "工业园区", "经济开发区创业路", "西安高新区科技路"])
+@pytest.mark.parametrize("text", ["高新区科技路", "工业园区", "经济开发区创业路", "西安高新区科技路", "开发区"])
 def test_bare_zone_name_is_not_a_place(admin_index, text):
     """“高新区”全国有几十个，不能落到恰好登记过这个名称的那一个（兰州城关区、哈尔滨巴彦县）。"""
     assert all(c.finest.level < 4 for c in admin_index.resolve(text))
@@ -208,3 +208,15 @@ def test_name_starting_with_a_region(tmp_path):
 def test_city_without_districts_has_center(engine):
     r = best(engine, "广东省东莞市")
     assert r["precision"] in ("city", "district") and r["confidence"] > 0.8
+
+
+def test_place_far_from_the_written_town(tmp_path_factory):
+    """地址写了温泉镇，同名的店却在 17 公里外的永定路街道：不能当作确定的结果；写错成相邻街道的不受影响。"""
+    e = Engine(Settings(db_path=small_db(str(tmp_path_factory.mktemp("town")), [
+        {"name": "云帆咖啡", "kind": "poi", "lng": 116.267, "lat": 39.912, "adcode": "110108002"},
+        {"name": "星光书店", "kind": "poi", "lng": 116.298, "lat": 39.960, "adcode": "110108012"},
+        {"name": "晨曦大厦", "kind": "poi", "lng": 116.267, "lat": 39.912, "adcode": "110108"}])))
+    assert best(e, "北京市海淀区永定路街道云帆咖啡")["confidence"] > 0.8
+    assert best(e, "北京市海淀区温泉镇云帆咖啡")["confidence"] < 0.6
+    assert best(e, "北京市海淀区中关村街道星光书店")["confidence"] > 0.8
+    assert best(e, "北京市海淀区温泉镇晨曦大厦")["confidence"] > 0.8  # 不知道它在哪个乡镇，不好判断

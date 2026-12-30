@@ -165,9 +165,21 @@ def short_names(name: str, level: int) -> list[str]:
         if name.endswith(suf) and len(name) - len(suf) >= 2:
             out.append(name[: -len(suf)])
             break
-    if level == LEVEL_TOWN and name.endswith("办事处"):
-        out.append(name[:-3])  # 漓东街道办事处 → 漓东街道
     return [o for o in dict.fromkeys(out) if o != name]
+
+
+def town_forms(name: str) -> list[str]:
+    """乡镇的其他写法，不含本名。“漓东街道办事处”即漓东街道；“四季青地区”（北京等地的地区办事处）和四季青镇、
+    来广营乡是一个机构两块牌子，地址和地图里多写成镇、乡。"""
+    base = name.removesuffix("办事处")
+    out = [base]
+    if base.endswith("地区"):
+        stem = base[:-2]
+        if stem.endswith(("镇", "乡", "街道")):  # 杨镇地区 → 杨镇
+            out.append(stem)
+        if not stem.endswith("街道"):
+            out += [stem + "镇", stem + "乡"]
+    return [f for f in out if f != name and len(f) > 1]
 
 
 @dataclass(slots=True)
@@ -293,6 +305,11 @@ class AdminIndex:
                 continue
             for s in short_names(a.name, a.level):
                 forms[s].append((a.code, "short"))
+            if a.level == LEVEL_TOWN:
+                for s in town_forms(a.name):
+                    # 不带“街道”“镇”“乡”的，和“良乡”“杨镇”，常是路名、地点名称的开头（良乡东路），按简称对待
+                    whole = len(s) > 2 and _TOWN_SUFFIX_RE.search(s)
+                    forms[s].append((a.code, "zone" if _ZONE_NAME_RE.fullmatch(s) else "alias" if whole else "short"))
             if a.level == LEVEL_DISTRICT and is_zone(a.code):
                 for s in self._zone_forms(a.name, a.code):
                     forms[s].append((a.code, "zone"))

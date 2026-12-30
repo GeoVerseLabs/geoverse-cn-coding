@@ -25,7 +25,17 @@ from shapely import STRtree
 from shapely.geometry import mapping
 from shapely.geometry.base import BaseGeometry
 
-from ..admin import LEVEL_CITY, LEVEL_DISTRICT, LEVEL_PROVINCE, LEVEL_TOWN, Admin, AdminIndex, is_zone, short_names
+from ..admin import (
+    LEVEL_CITY,
+    LEVEL_DISTRICT,
+    LEVEL_PROVINCE,
+    LEVEL_TOWN,
+    Admin,
+    AdminIndex,
+    is_zone,
+    short_names,
+    town_forms,
+)
 from ..boundary import BoundaryIndex
 from ..build import _uid
 from ..coords import gcj02_to_wgs84
@@ -325,7 +335,7 @@ def fetch_area(ov: Overture, index: AdminIndex, code: str) -> Area:
     def find(a: Admin, inside: BaseGeometry | None = None) -> BaseGeometry | None:
         """同名的面里取包含该区划中心点的；没有中心点时要求唯一。"""
         for sub in _ZONE_SUBTYPES if a.level == LEVEL_DISTRICT and is_zone(a.code) else _SUBTYPES[a.level]:
-            for name in _name_forms(a.name):
+            for name in (a.name, *(town_forms(a.name) if a.level == LEVEL_TOWN else ())):
                 cands = shapes.get((sub, name), [])
                 if inside is not None:
                     cands = [g for g in cands if inside.contains(g.representative_point())]
@@ -359,15 +369,6 @@ def fetch_area(ov: Overture, index: AdminIndex, code: str) -> Area:
     others = {n for a in index.by_code.values() if a.level <= LEVEL_CITY and not a.virtual and not code.startswith(a.code)
               for n in short_names(a.name, a.level)}
     return Area(region, own, parts, tuple(sorted(others)))
-
-
-def _name_forms(name: str) -> list[str]:
-    out = [name]
-    if name.endswith("街道办事处"):
-        out.append(name[:-3])
-    elif name.endswith("地区办事处"):
-        out += [name[:-3], name[:-5] + "镇", name[:-5] + "乡"]
-    return out
 
 
 def _strings(*values: str):

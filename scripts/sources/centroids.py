@@ -31,6 +31,7 @@ from cngeocoder.admin import (  # noqa: E402
     is_zone,
     load_admin_csvs,
     short_names,
+    town_forms,
     zone_names,
 )
 from cngeocoder.geo import haversine  # noqa: E402
@@ -60,15 +61,6 @@ def name_variants(name: str | None) -> list[str]:
     """“武汉经济技术开发区（汉南区）”→ [武汉经济技术开发区, 汉南区]。"""
     parts = [name, *re.findall(r"[（(]([^）)]+)[）)]", name or "")]
     return list(dict.fromkeys(c for c in map(clean, parts) if c))
-
-
-def town_forms(name: str) -> list[str]:
-    out = [name]
-    if name.endswith("办事处"):
-        out.append(name[:-3])
-    if name.endswith("地区办事处"):
-        out.append(name[:-5] + "地区")
-    return out
 
 
 def point(row: dict) -> Point:
@@ -201,7 +193,7 @@ class Matcher:
 
     @staticmethod
     def _pick_town(pool: dict, name: str) -> dict | None:
-        for v in town_forms(name):
+        for v in (name, *town_forms(name)):
             found = pool.get(v, [])
             if len(found) > 1:  # 同名的有多个时取乡镇而不是村
                 found = [c for c in found if dict(c["local_type"] or []).get("en") in ("town", "city")] or found
@@ -245,7 +237,7 @@ class Matcher:
         towns = {}
         for t in self.children[z.code]:
             r = self._pick_town({v: [c for c in self.d.in_city.get((home, v), []) if c["subtype"] == "locality"]
-                                 for v in town_forms(t.name)}, t.name)
+                                 for v in (t.name, *town_forms(t.name))}, t.name)
             if r is not None and km(point(r), self.out[city.code][0]) < 150:
                 towns[t.code] = (t, r)
         middle = self._middle([point(r) for _, r in towns.values()])

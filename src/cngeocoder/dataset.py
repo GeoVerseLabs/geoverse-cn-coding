@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -241,13 +242,19 @@ class KnownNames:
                 for n in (name, *(alias.split("|") if alias else ())):
                     self.names.setdefault(n, []).append((lng, lat, source or ""))
 
-    def settle(self, source: str, names: Iterable[str | None]) -> None:
-        """新的一批里只有一条、更可靠的来源（名称前缀为 source）里也只有一处的，当成同一个地点，相距再远也以已有的为准。
+    def settle(self, rows: Iterable[dict], weaker: str) -> None:
+        """已有的只有一处、新的一批里也只有个别几条在别处的，当成同一个地点，相距再远也以已有的为准。
 
-        商业地点来自用户签到、商家填报，“南山公园”会标到几公里外；连锁店在一批里有很多条，不受影响。
+        商业地点来自用户签到、商家填报，“南山公园”会标到几公里外；连锁店在别处有很多条，不受影响。
+        名称前缀为 weaker 的来源（楼宇，很多以租户的品牌命名）不当作依据。
         """
-        self.settled = {n for n, k in Counter(names).items()
-                        if k == 1 and n and sum(s.startswith(source) for *_, s in self.names.get(n, ())) == 1}
+        away: Counter[str] = Counter()
+        for r in rows:
+            with contextlib.suppress(KeyError, TypeError, ValueError):  # 有问题的行写入时再说明原因
+                if r["name"] in self.names and not self.has(r["name"], float(r["lng"]), float(r["lat"])):
+                    away[r["name"]] += 1
+        self.settled = {n for n, k in away.items()
+                        if k <= 2 and sum(not s.startswith(weaker) for *_, s in self.names[n]) == 1}
 
     def has(self, name: str | None, lng: float, lat: float) -> bool:
         return name in self.settled or any(haversine(lng, lat, x, y) <= self.radius
@@ -295,9 +302,10 @@ class DatasetWriter:
         label = _pick(row, "name") or _pick(row, "address")
         try:
             if self.by_boundary and self.indexer.bindex:
-                code = self.indexer.bindex.locate(float(row["lng"]), float(row["lat"]))
-                if code:
-                    row = {**row, "adcode": code}
+                with contextlib.suppress(KeyError, TypeError, ValueError):  # 坐标有问题的，由下面的 point 说明原因
+                    code = self.indexer.bindex.locate(float(row["lng"]), float(row["lat"]))
+                    if code:
+                        row = {**row, "adcode": code}
             rec = self.indexer.point(row, self.next_id, self.name)
         except ValueError as e:
             return self.skip(line, str(e), label)

@@ -139,9 +139,14 @@ def test_known_names(mini_db):
     assert known.has("测试大厦", x + 0.001, y) and known.has("测大", x, y)  # 别名也算
     assert not known.has("测试大厦", x + 0.02, y) and not known.has("别的大厦", x, y) and not known.has(None, x, y)
     assert not KnownNames(db, box, 500, skip_sources=("places",)).has("测试大厦", x, y)
-    # 两边都只有一处的，相距再远也当成同一个；新的一批里有好几处（连锁店）的不算
-    known.settle("places", ["测试大厦", "月光花园", "月光花园"])
-    assert known.has("测试大厦", x + 0.5, y) and not known.has("月光花园", x, y)
+    # 已有的只有一处、新的一批里也只有个别标在远处的，当成同一个；远处有很多的（连锁店）不算
+    def batch(name, *offsets):
+        return [{"name": name, "lng": x + d, "lat": y} for d in offsets]
+
+    known.settle([*batch("测试大厦", 0, 0.001, 0.5), *batch("星光便利店", 0.1, 0.2, 0.3), {"name": "测试大厦"}, {}], weaker="overture-")
+    assert known.has("测试大厦", x + 0.5, y) and not known.has("星光便利店", x + 0.1, y)
+    known.settle(batch("测试大厦", 0.5), weaker="places")  # 已有的来自不太可靠的来源，不能当依据
+    assert not known.has("测试大厦", x + 0.5, y)
 
 
 def test_owner(mini_db, tmp_path):
