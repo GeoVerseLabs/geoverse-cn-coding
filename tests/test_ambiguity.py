@@ -100,11 +100,29 @@ def test_zone_without_boundary_keeps_ambiguity(tmp_path):
 
 
 def test_builtin_data_never_answers_with_another_province(engine):
-    """只有内置区划时，没有坐标的开发区退到城市中心，不能给出别的省的同名“工业园区”。"""
-    for q in ("苏州工业园区星湖街328号", "长春净月高新技术产业开发区", "西安高新区科技路"):
+    """只有内置区划时，开发区里的地址退到开发区或城市中心，不能给出别的省的同名“工业园区”。"""
+    for q in ("苏州工业园区星湖街328号", "西安高新区科技路", "石家庄高新区长江大道"):
         r = engine.geocoder.geocode(q)
         assert all(x["confidence"] < 0.6 for x in r["results"])
-        assert r["parsed"]["adcode"]["province"] in ("320000", "220000", "610000")
+        assert r["parsed"]["adcode"]["province"] in ("320000", "610000", "130000")
+
+
+def test_zone_has_its_own_center(engine, engine_no_boundary):
+    r = engine.geocoder.geocode("长春净月高新技术产业开发区")["results"][0]
+    assert r["precision"] == "district" and r["confidence"] >= 0.8
+    assert r["location"]["lng"] == pytest.approx(125.45, abs=0.1) and r["location"]["lat"] == pytest.approx(43.78, abs=0.1)
+    # 逆地理编码按最近的中心点判断行政区时只看正式区县
+    assert not is_zone(engine_no_boundary.reverse.reverse(125.417268, 43.779539)["adcode"]["district"])
+
+
+@pytest.mark.parametrize(("text", "code"), [
+    ("苏州市高新区", "320505"), ("苏州高新区狮山街道", "320505"), ("青岛市开发区", "370211"), ("青岛西海岸新区", "370211"),
+    ("无锡市高新区", "320214"), ("常州市高新区", "320411"), ("天津开发区", "120116"), ("杭州经开区", "330114"),
+    ("大连市金普新区", "210213"), ("广州市开发区", "440112"),
+])
+def test_zone_run_by_a_district(admin_index, text, code):
+    """与正式区县合署办公的开发区对到那个区县；市里的高新区优先于某个区下面叫“高新区”的乡级单位。"""
+    assert admin_index.resolve(text)[0].levels[3].code == code
 
 
 def test_formal_district_wins_over_zone():

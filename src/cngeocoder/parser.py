@@ -283,16 +283,23 @@ class AddressParser:
         return main
 
     def parse_as_name(self, p: ParsedAddress, city: str | None = None) -> ParsedAddress | None:
-        """名称开头恰好是某地的简称（“玉龙公园”，云南有玉龙县）：把它也当作名称的一部分重新解析。
+        """名称开头恰好是某地的简称（“玉龙公园”，云南有玉龙县），或者城市后面的“高新区”指的是下面某个县市的高新区
+        （“苏州市高新区复旦科技园”在昆山）：把它也当作名称的一部分重新解析。
 
         行政区写了全称、写了上下两级（深圳南山…），或者剩余部分不是地点名称的，不会是这种情况，返回 None。
         """
         ch = p.chain
-        if ch is None or not p.poi or p.road or len(ch.matched) != 1 or ch.start or ch.matched[0].kind == "full":
+        if ch is None or not p.poi or p.road or ch.start or not ch.matched:
             return None
-        hint = self.admin.resolve_hint(city)
-        q = self._parse_detail(p.raw, p.normalized, self.admin.chain_for(hint[0], score=0.5) if hint else None,
-                               p.normalized)
+        *upper, last = ch.matched
+        if last.kind == "zone" and last.level == LEVEL_DISTRICT and upper:
+            chain, rest = self.admin.chain_for(upper[-1].code), p.normalized[upper[-1].end:]
+        elif not upper and last.kind != "full":
+            hint = self.admin.resolve_hint(city)
+            chain, rest = self.admin.chain_for(hint[0], score=0.5) if hint else None, p.normalized
+        else:
+            return None
+        q = self._parse_detail(p.raw, p.normalized, chain, rest)
         q.corrections, q.traditional, q.removed = p.corrections, p.traditional, p.removed
         return q if q.poi else None
 

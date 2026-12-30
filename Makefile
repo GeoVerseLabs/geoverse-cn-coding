@@ -25,7 +25,7 @@ data:
 # 重新生成内置补充数据（需要网络与 pip install -e ".[sources]"）
 sources:
 	$(PY) scripts/sources/areacodes.py
-	$(PY) scripts/sources/overture.py admin
+	$(PY) scripts/sources/centroids.py
 
 serve:
 	GEOCODER_DB=$(DB) cngeocoder serve --port 8000

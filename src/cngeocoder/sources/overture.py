@@ -35,7 +35,7 @@ from .http import Http, SourceError
 
 BUCKET = "https://overturemaps-us-west-2.s3.us-west-2.amazonaws.com"
 STAC = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/stac"
-THEMES = {"division_area": "divisions", "segment": "transportation", "land_use": "base", "infrastructure": "base",
+THEMES = {"division": "divisions", "division_area": "divisions", "segment": "transportation", "land_use": "base", "infrastructure": "base",
           "water": "base", "land": "base", "building": "buildings", "place": "places"}
 BBox = tuple[float, float, float, float]
 

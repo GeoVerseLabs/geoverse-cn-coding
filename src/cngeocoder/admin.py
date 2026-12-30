@@ -63,6 +63,8 @@ ZONE_NAME = (r"(?:国家级?|省级|市级|县)?(?:高新技术|高技术|高新
              r"(?:开发区|园区|高新区|经开区|新区|示范区|实验区|试验区|管理区|集中区|集聚区|度假区|保税港?区|加工区|空港区)"
              r"(?:管理委员会|管委会|办事处)?")
 _ZONE_NAME_RE = re.compile(ZONE_NAME)
+_ROAD_NEXT_RE = re.compile(r"大道|大街|[路街]")  # “开发区大道”“高新区路”是路名
+_ZONE_TITLE_RE = re.compile(r"(?:开发区|园区|新区|集聚区|示范区|实验区)$")
 _ZONE_TAILS = (  # 正式名称的后半段 → 常见的几种写法
     (re.compile(r"(?:高新技术产业|高新技术|高技术产业|火炬高技术产业)(?:开发区|园区)$"),
      ("高新技术产业开发区", "高新技术开发区", "高新开发区", "高新区")),
@@ -264,8 +266,7 @@ class AdminIndex:
             for s in short_names(a.name, a.level):
                 forms[s].append((a.code, "short"))
             if a.level == LEVEL_DISTRICT and is_zone(a.code):
-                above = [u for u in (self.by_code.get(a.code[:2]), self.by_code.get(a.code[:4])) if u is not None]
-                for s in zone_names(a.name, [n for u in above for n in (u.name, *short_names(u.name, u.level))]):
+                for s in self._zone_forms(a.name, a.code):
                     forms[s].append((a.code, "zone"))
             # 县改区、县级市改区之后旧称仍然常见：密云县 → 密云区
             if a.level == LEVEL_DISTRICT and a.name.endswith("区") and not a.name.endswith("新区"):
@@ -279,9 +280,15 @@ class AdminIndex:
             alias, code = item[0], item[1]
             kind = item[2] if len(item) > 2 and item[2] in KIND_WEIGHT else "alias"
             c = native_code(code)
+            if c not in self.by_code or not alias:
+                continue
             # 旧名允许和别处现行的全称相同（重庆原江北区 / 宁波江北区）：权重较低，写了上级时由上级区分
-            if c in self.by_code and alias and (kind == "hist" or alias not in full_names):
+            if kind == "hist" or alias not in full_names:
                 forms[alias].append((c, kind))
+            # 与正式区县合署的开发区（苏州高新技术产业开发区 → 虎丘区），简称和单列的开发区一样处理
+            if kind == "alias" and self.by_code[c].level == LEVEL_DISTRICT and _ZONE_TITLE_RE.search(alias):
+                for s in self._zone_forms(alias, c):
+                    forms[s].append((c, "zone"))
         # 同一个 form 下同一 code 只保留权重最高的一种
         self.forms: dict[str, list[tuple[str, str]]] = {}
         for f, lst in forms.items():
@@ -304,6 +311,10 @@ class AdminIndex:
             self._ac.make_automaton()
         else:  # pragma: no cover
             self._ac = _PyMatcher(self.forms)
+
+    def _zone_forms(self, name: str, code: str) -> list[str]:
+        above = [u for u in (self.by_code.get(code[:2]), self.by_code.get(code[:4])) if u is not None]
+        return zone_names(name, [n for u in above for n in (u.name, *short_names(u.name, u.level))])
 
     # ------------------------------------------------------------------ 查询
     def get(self, code: str | None) -> Admin | None:
@@ -405,7 +416,7 @@ class AdminIndex:
             # 简称后面紧跟另一个行政区（“深圳南山”）时不受后续字限制
             blocked = nxt in _SHORT_BLOCK_NEXT and end not in starts
             for code, kind in self.forms[form]:
-                if kind in ("short", "nick") and blocked:
+                if kind in ("short", "nick") and blocked or kind == "zone" and _ROAD_NEXT_RE.match(text, end):
                     continue
                 a = self.by_code[code]
                 out.append(Match(start, end, form, code, a.level, kind))
@@ -429,9 +440,11 @@ class AdminIndex:
         best: list[tuple[float, int]] = [(float("-inf"), -1)] * n
         for i, m in enumerate(matches):
             # 作为链首：简称/推导别名必须在开头；全称允许前面有少量噪声；开发区通名只有 city 参数指明了城市才行
+            # “常州市高新区”指市里的高新区（新北区），不是武进区下面叫“高新区”的乡级单位
+            minor = 0.1 if m.kind == "zone" and m.level == LEVEL_TOWN else 0.0
             if m.kind == "zone":
                 given = m.start == 0 and any(m.code.startswith(h) for h in hint_codes)
-                head = m.weight if given else float("-inf")
+                head = m.weight - minor if given else float("-inf")
             elif m.kind in _CONTIGUOUS_KINDS:
                 head = m.weight if m.start == 0 else float("-inf")
             else:
@@ -446,7 +459,7 @@ class AdminIndex:
                 gap = m.start - pj.end
                 if gap > 0 and m.kind in _CONTIGUOUS_KINDS:
                     continue
-                s = best[j][0] + m.weight - min(0.8, 0.08 * gap)
+                s = best[j][0] + m.weight - min(0.8, 0.08 * gap) - (minor if pj.level < LEVEL_DISTRICT else 0.0)
                 if s > cand[0]:
                     cand = (s, j)
             best[i] = cand

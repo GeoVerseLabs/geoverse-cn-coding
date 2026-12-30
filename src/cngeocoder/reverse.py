@@ -14,7 +14,7 @@ from functools import lru_cache
 import numpy as np
 import shapely
 
-from .admin import LEVEL_DISTRICT, AdminChain, AdminIndex
+from .admin import LEVEL_DISTRICT, AdminChain, AdminIndex, is_zone
 from .boundary import BoundaryIndex
 from .cache import LRUCache
 from .geo import LocalProjection, bbox_around, bearing, direction_cn, haversine
@@ -27,7 +27,8 @@ class ReverseGeocoder:
                  cache_size: int = 50000):
         self.store, self.admin, self.boundaries = store, admin, boundaries
         self.cache = LRUCache(cache_size)
-        ds = [a for a in admin.by_code.values() if a.level == LEVEL_DISTRICT and a.lng is not None]
+        # 开发区和正式区县重叠，按最近的中心点判断时只看正式区县
+        ds = [a for a in admin.by_code.values() if a.level == LEVEL_DISTRICT and a.lng is not None and not is_zone(a.code)]
         self._dc_codes = [a.code for a in ds]
         self._dc_xy = np.array([[a.lng, a.lat] for a in ds], dtype=float).reshape(-1, 2)
 
