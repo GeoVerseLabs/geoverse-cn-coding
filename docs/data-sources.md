@@ -41,7 +41,8 @@
 
 - **文件**：`data/admin/provinces.csv`、`cities.csv`、`areas.csv`、`streets.csv`（省 31、地 342、县 2,978、乡 41,352 条）。
 - **出处**：国家统计局《统计用区划代码和城乡划分代码》2023 版（截至 2023-06-30），社区整理版 [modood/Administrative-divisions-of-China](https://github.com/modood/Administrative-divisions-of-China)，WTFPL 许可。
-- **时效**：该项目说明，国家统计局自 2024 年 10 月起继续公开编制规则，但不再公开具体代码，因此 2023 版是可获得的最后一版乡级全量数据。
+- **时效**：国家统计局 2025 年 9 月[答复](https://www.stats.gov.cn/hd/lyzx/zxgk/202509/t20250903_1960996.html)，自 2024 年 10 月起继续公开编制规则，不再公开具体代码。因此 2023 版是可获得的最后一版乡级全量数据。
+- **合规提示**：同一份答复称这套代码是政府统计工作中使用的内部资料，不适用于向全社会公开。仓库内置的是停止公开之前已经发布的版本；WTFPL 是社区整理者给出的许可，不代表统计局的授权。对外分发整张代码表前请自行评估，乡级可以更新为民政部口径的名录（第 3.4 节）。
 - **特点**：除正式行政区外，还含 124 个统计局为开发区、管理区单编的县级代码（编码第 5 位为 7，如 320576 苏州工业园区）。地址里常直接写开发区名称，所以保留。
 - **已知问题**：少数乡镇名称带了区县前缀（如“济源市沁园街道”），加载时自动去掉。
 
@@ -245,6 +246,7 @@ cngeocoder import osm_points.geojson --kind places --coordsys wgs84
 
 - [yescallop/areacodes](https://github.com/yescallop/areacodes)：县级以上区划代码 1981–2025，CC0
 - [modood/Administrative-divisions-of-China](https://github.com/modood/Administrative-divisions-of-China)：统计用区划代码 2023 整理版，WTFPL
+- [国家统计局关于统计用区划代码公开范围的答复](https://www.stats.gov.cn/hd/lyzx/zxgk/202509/t20250903_1960996.html)（2025 年 9 月）
 - [nbsetsail/real-china-division](https://github.com/nbsetsail/real-china-division)：民政部口径四级区划与变更事件，CC BY 4.0
 - [zzycjcg/cn-division-snapshots](https://github.com/zzycjcg/cn-division-snapshots)：国家地名信息库年度快照，用于交叉核对
 - [《行政区划代码管理办法》全文](https://www.gov.cn/gongbao/2025/issue_12226/202508/content_7036972.html)，中国政府网
