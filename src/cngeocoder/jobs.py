@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 ACTIVE = ("queued", "running")
-_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
+_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{9}")
 _EXT = re.compile(r"(\.[A-Za-z0-9]{1,8}){1,2}$")
 _KEEP_JOBS = 100
 _KEEP_FILES = 24 * 3600  # 上传后没有导入的文件保留多久（秒）
@@ -50,7 +50,9 @@ class TooLarge(EditError):
 
 
 def _new_id() -> str:
-    return time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+    """按时间排序的编号：日期、时间、微秒（十六进制）和随机数。"""
+    now = time.time()
+    return time.strftime("%Y%m%d-%H%M%S-", time.localtime(now)) + f"{int(now % 1 * 1e6):05x}{secrets.token_hex(2)}"
 
 
 def _write_json(path: str, obj: dict) -> None:

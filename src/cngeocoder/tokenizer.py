@@ -8,6 +8,7 @@ SQLite FTS5 自带分词器不切中文，这里在入库和查询两侧都把�
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 _TOKEN_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]+|[A-Za-z0-9]+")
 
@@ -31,6 +32,12 @@ def ngrams(text: str) -> list[str]:
         else:
             out.append(t.lower())
     return out
+
+
+@lru_cache(maxsize=8192)
+def _grams(text: str) -> tuple[str, ...]:
+    """比对名称时，一次查询的几种写法要和上百个候选逐一比较，切分结果留着复用。"""
+    return tuple(ngrams(text))
 
 
 def index_text(*parts: str | None) -> str:
@@ -67,7 +74,7 @@ def dice(a: str, b: str) -> float:
         return 0.0
     if a == b:
         return 1.0
-    ga, gb = ngrams(a), ngrams(b)
+    ga, gb = _grams(a), _grams(b)
     if not ga or not gb:
         return 0.0
     sb = list(gb)
@@ -80,8 +87,12 @@ def dice(a: str, b: str) -> float:
 
 
 def is_subsequence(short: str, long: str) -> bool:
-    it = iter(long)
-    return all(ch in it for ch in short)
+    i = 0
+    for ch in short:
+        i = long.find(ch, i) + 1
+        if not i:
+            return False
+    return True
 
 
 def name_similarity(query: str, name: str) -> float:

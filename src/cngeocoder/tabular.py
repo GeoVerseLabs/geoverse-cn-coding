@@ -499,11 +499,13 @@ def _plain_number(s: str) -> str:
 def _detect_encoding(path: str) -> str:
     """整个文件按 UTF-8 检查一遍；不是 UTF-8 时按 GB18030（兼容 GBK、GB2312）。"""
     with _open(path) as f:
-        head = f.read(4)
+        head = f.read(4096)
         if head.startswith(codecs.BOM_UTF8):
             return "utf-8-sig"
         if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             return "utf-16"
+        if b"\0" in head:  # 图片、压缩包、改了扩展名的 Excel
+            raise EditError("文件内容不是文本，可能改过扩展名。Excel 文件请用 .xlsx 扩展名")
         dec = codecs.getincrementaldecoder("utf-8")()
         try:
             dec.decode(head)
