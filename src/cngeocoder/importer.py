@@ -46,6 +46,7 @@ log = logging.getLogger(__name__)
 
 # 进度回调 report(阶段, 完成比例 0~1 或 None, 说明)；要取消时在回调里抛 Cancelled
 Report = Callable[[str, "float | None", "str | None"], None]
+REPLACING = "替换数据文件"  # 最后一个阶段，从这里开始不能再取消
 
 
 class ImportBusy(EditError):
@@ -63,12 +64,14 @@ def _silent(_stage: str, _done: float | None = None, _note: str | None = None) -
 
 
 # ---------------------------------------------------------------------- 锁
-class ImportLock:
-    """导入锁。用一个空的 SQLite 文件的排他锁实现：各平台一致，进程异常退出时由操作系统释放，不会留下死锁。"""
+class FileLock:
+    """跨进程的排他锁。用一个空的 SQLite 文件实现：各平台一致，进程异常退出时由操作系统释放，不会留下死锁。
 
-    def __init__(self, db_path: str):
-        self.db_path = os.path.realpath(db_path)
-        self.path = self.db_path + ".lock"
+    owner 是参照文件，锁文件沿用它的权限和属主。
+    """
+
+    def __init__(self, path: str, owner: str | None = None):
+        self.path, self.owner = path, owner
         self._conn: sqlite3.Connection | None = None
 
     def acquire(self, timeout: float = 5.0) -> bool:
@@ -78,8 +81,9 @@ class ImportLock:
         except sqlite3.OperationalError as e:
             if "locked" in str(e):
                 return False
-            raise EditError(f"数据文件所在目录不可写，无法导入: {os.path.dirname(self.path)}") from e
-        _same_owner(self.path, self.db_path)
+            raise EditError(f"目录不可写，无法导入: {os.path.dirname(self.path)}") from e
+        if self.owner:
+            _same_owner(self.path, self.owner)
         self._conn = c
         return True
 
@@ -88,19 +92,26 @@ class ImportLock:
             self._conn.close()
             self._conn = None
 
-    @classmethod
-    def held(cls, db_path: str) -> bool:
-        """是否有导入在进行。"""
-        lock = cls(db_path)
-        if not os.path.exists(lock.path):
+    def held(self) -> bool:
+        """是否有别的进程持有。"""
+        if not os.path.exists(self.path):
             return False
+        probe = FileLock(self.path)
         try:
-            if not lock.acquire(timeout=0):
+            if not probe.acquire(timeout=0):
                 return True
         except EditError:
             return False
-        lock.release()
+        probe.release()
         return False
+
+
+class ImportLock(FileLock):
+    """一个数据文件同一时间只能有一个导入。"""
+
+    def __init__(self, db_path: str):
+        path = os.path.realpath(db_path)
+        super().__init__(path + ".lock", path)
 
 
 def _same_owner(path: str, ref: str) -> None:
@@ -217,7 +228,7 @@ class ImportSession:
         db.close()
         _fsync(self.tmp)
 
-        self.report("替换数据文件", None, None)
+        self.report(REPLACING, None, None)
         with self._live() as live:
             if file_identity(self.path) != self.identity:
                 raise EditError("数据文件在导入期间被替换（重新建库？），本次导入已放弃，请重新导入")

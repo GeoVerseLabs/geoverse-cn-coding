@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .admin import AdminIndex
@@ -19,6 +20,7 @@ from .dataset import read_index
 from .edit import DataManager
 from .fallback import TiandituGeocoder
 from .geocoder import Geocoder
+from .imports import Imports
 from .parser import AddressParser
 from .reverse import ReverseGeocoder
 from .store import Store
@@ -103,6 +105,7 @@ class Engine:
                                          daily_quota=settings.tianditu_daily_quota) if settings.tianditu_tk else None
         self._data = self._load()
         self.manager = DataManager(self)
+        self.imports = Imports(self)
         self._checked = time.monotonic()
         self._sync_lock = threading.Lock()
         self._reload_lock = threading.Lock()
@@ -159,6 +162,20 @@ class Engine:
                     data.version = v
                     data.parser.road_lexicon.update(data.store.road_names())
                     self._clear_caches()
+
+    def watch(self) -> Callable[[], None]:
+        """在后台每秒检查一次，访问量很低的服务导入完也能马上用上新数据。返回停止函数。"""
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(self.SYNC_INTERVAL):
+                try:
+                    self.sync()
+                except Exception:  # noqa: BLE001 数据文件暂时读不了时下次再查
+                    log.exception("检查数据文件时出错")
+
+        threading.Thread(target=loop, name="cngeocoder-watch", daemon=True).start()
+        return stop.set
 
     def _reload_later(self) -> None:
         if self._loading is not None and self._loading.is_alive():

@@ -1,4 +1,4 @@
-"""命令行：建库、解析、正向/逆向编码、评测、启动服务、MCP（stdio）、密钥生成、变更日志导出。"""
+"""命令行：建库、解析、正向/逆向编码、评测、启动服务、MCP（stdio）、密钥生成、变更日志导出。数据导入见 cli_data.py。"""
 
 from __future__ import annotations
 
@@ -26,16 +26,51 @@ def _engine(args, editable: bool | None = None):
 
 def cmd_build(args) -> int:
     from .build import BuildInputs, build
+    from .importer import ImportBusy, ImportLock
 
-    stats = build(BuildInputs(
-        admin_dir=args.admin_dir, out=args.out, aliases=tuple(args.aliases or ()),
-        boundaries=tuple(args.boundaries or ()), centroids=tuple(args.centroids or ()),
-        places=tuple(args.places or ()), roads=tuple(args.roads or ()), memory=tuple(args.memory or ()),
-        edits=tuple(args.edits or ()), coordsys=args.coordsys,
-        simplify=args.simplify,
-    ))
+    exists = os.path.exists(args.out)
+    keep = (args.out if exists else None) if args.keep == "" else args.keep
+    lock = ImportLock(args.out) if exists else None
+    if lock and not lock.acquire():
+        raise ImportBusy("这个数据文件正在导入数据，等它结束后再建库")
+    try:
+        if exists and not keep:
+            _back_up(args.out, bool(args.edits))
+        stats = build(BuildInputs(
+            admin_dir=args.admin_dir, out=args.out, aliases=tuple(args.aliases or ()),
+            boundaries=tuple(args.boundaries or ()), centroids=tuple(args.centroids or ()),
+            places=tuple(args.places or ()), roads=tuple(args.roads or ()), memory=tuple(args.memory or ()),
+            edits=tuple(args.edits or ()), keep=keep, coordsys=args.coordsys, simplify=args.simplify,
+        ))
+    finally:
+        if lock:
+            lock.release()
     _dump(stats)
     return 0
+
+
+def _back_up(path: str, edits_given: bool) -> None:
+    """旧数据文件里有导入的数据或在线编辑、又没有要求保留时，重建会把它们丢掉：先把旧文件留一份。"""
+    import shutil
+    import sqlite3
+
+    db = sqlite3.connect(f"file:{os.path.abspath(path)}?mode=ro", uri=True)
+    try:
+        def count(table: str) -> int:
+            try:
+                return db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            except sqlite3.DatabaseError:  # 旧版本没有这张表，或者文件已损坏
+                return 0
+
+        datasets, edits = count("dataset"), 0 if edits_given else count("change_log")
+    finally:
+        db.close()
+    if not datasets and not edits:
+        return
+    bak = f"{path}.bak"
+    shutil.copy2(path, bak)
+    lost = "、".join(t for t in (f"{datasets} 个导入的数据集" if datasets else "", f"{edits} 条在线编辑" if edits else "") if t)
+    print(f"旧数据文件里有 {lost}，这次重建不会带过来。旧文件已备份为 {bak}；要保留请加 --keep 重新建库", file=sys.stderr)
 
 
 def cmd_parse(args) -> int:
@@ -128,6 +163,7 @@ def cmd_mcp(args) -> int:
     p = _stdio_principal(args)
     eng = _engine(args, editable=True if p.role == "admin" and args.editable else None)
     print(f"MCP stdio: {p.name}（{p.role}{'，范围 ' + ','.join(p.regions) if p.regions else ''}）", file=sys.stderr)
+    eng.watch()
     serve_stdio(McpServer(eng), p)
     return 0
 
@@ -166,11 +202,13 @@ def cmd_edits_export(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .cli_data import add_commands
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     default_admin = os.environ.get("GEOCODER_ADMIN_DIR", "data/admin")
     ap = argparse.ArgumentParser(prog="cngeocoder", description="中国地址地理编码服务")
     ap.add_argument("--db", help="数据文件路径（默认取 GEOCODER_DB 环境变量）")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="命令")
 
     b = sub.add_parser("build", help="离线建库")
     b.add_argument("--admin-dir", default=default_admin)
@@ -181,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--roads", nargs="*", help="道路 GeoJSON")
     b.add_argument("--memory", nargs="*", help="历史确认结果 CSV/JSONL（address,lng,lat[,coordsys,count]），含 /v1/feedback 日志")
     b.add_argument("--edits", nargs="*", help="在线编辑的变更日志 JSONL（cngeocoder edits export 导出），建库最后按顺序重放")
+    b.add_argument("--keep", nargs="?", const="", metavar="旧数据文件",
+                   help="保留旧数据文件里导入的数据集、在线编辑和确认结果；不写路径时取 --out 原来的文件")
     b.add_argument("--coordsys", default="wgs84", help="输入数据坐标系（行内 coordsys 列优先）")
     b.add_argument("--simplify", type=float, default=0.0001, help="边界简化容差（度）")
     b.add_argument("--out", default=os.environ.get("GEOCODER_DB", "var/geocoder.db"))
@@ -240,8 +280,16 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--out", help="输出文件，默认标准输出")
     ex.set_defaults(func=cmd_edits_export)
 
+    add_commands(sub)
     args = ap.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ValueError as e:  # 输入有误（EditError 等）：给出原因，不打印堆栈
+        print(f"错误：{e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("已取消", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

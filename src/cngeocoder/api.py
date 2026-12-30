@@ -28,6 +28,7 @@ from fastapi.security import APIKeyHeader, HTTPBearer
 from pydantic import BaseModel, Field
 
 from . import __version__, coords
+from .api_imports import add_routes
 from .auth import AuthError, KeyRing, Principal, token_from
 from .edit import EditError
 from .engine import Engine, Settings
@@ -189,7 +190,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         holder["mcp"] = McpServer(e)
         if not ring.enabled:
             log.warning("未配置 API Key：查询与反馈接口无需鉴权，数据管理与 MCP 维护工具不可用")
+        stop = e.watch()
         yield
+        stop()
 
     docs = cfg.public_docs
     app = FastAPI(title="GeoVerse 中国地址编码服务", version=__version__, lifespan=lifespan,
@@ -354,7 +357,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         res = mgr().list_places(q, kind, adcode, source, offset, limit, regions=p.regions)
         return {**_out(res, cs), "coordsys": cs.value}
 
-    @app.get("/v1/admin/places/{uid}", tags=["admin"])
+    @app.get("/v1/admin/places/{uid:path}", tags=["admin"])
     def admin_place(uid: str, coordsys: str | None = None, p: Principal = admin) -> dict:
         cs = _cs(coordsys)
         return {**_out(mgr().get_place(uid, regions=p.regions), cs), "coordsys": cs.value}
@@ -365,7 +368,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         data = {"coordsys": cs.value, **body.to_data(partial=False)}  # 查询参数里的 coordsys 也作用于输入
         return {**_out(mgr().create_place(data, actor=p.name, regions=p.regions), cs), "coordsys": cs.value}
 
-    @app.patch("/v1/admin/places/{uid}", tags=["admin"])
+    @app.patch("/v1/admin/places/{uid:path}", tags=["admin"])
     def admin_update_place(uid: str, body: PlaceIn, coordsys: str | None = None, p: Principal = admin) -> dict:
         cs = _cs(body.coordsys or coordsys)
         data = body.to_data(partial=True)
@@ -376,7 +379,7 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
         data["coordsys"] = cs.value
         return {**_out(mgr().update_place(uid, data, actor=p.name, regions=p.regions), cs), "coordsys": cs.value}
 
-    @app.delete("/v1/admin/places/{uid}", tags=["admin"])
+    @app.delete("/v1/admin/places/{uid:path}", tags=["admin"])
     def admin_delete_place(uid: str, p: Principal = admin) -> dict:
         return {"deleted": mgr().delete_place(uid, actor=p.name, regions=p.regions)}
 
@@ -439,6 +442,9 @@ def create_app(settings: Settings | None = None, engine: Engine | None = None) -
     def admin_auth(_p: Principal = root) -> dict:
         """密钥配置概况与调用计数（不含密钥本身）。"""
         return ring.describe()
+
+    # ------------------------------------------------------------------ 数据导入
+    add_routes(app, lambda: eng().imports, admin)
 
     # ------------------------------------------------------------------ 管理界面
     @app.get("/admin", include_in_schema=False)

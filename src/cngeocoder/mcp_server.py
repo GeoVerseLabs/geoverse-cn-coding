@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "cngeocoder"
+MAX_ROWS = 2000  # import_places 一次最多多少行；更多的数据请上传文件
 
 INSTRUCTIONS = """中国地址编码服务（cngeocoder）。
 - 坐标默认 WGS84；从高德/腾讯拾取的坐标传 coordsys="gcj02"，百度传 "bd09"，结果按同一坐标系返回。
@@ -37,6 +38,9 @@ INSTRUCTIONS = """中国地址编码服务（cngeocoder）。
   用 search_regions 找区划编码（adcode）；新增 / 修改后用 geocode 验证效果；
   “某种写法应该落到某个坐标”用 add_memory（历史确认结果），而不是新建要素；
   待审核队列（兜底结果、业务反馈）用 list_review / resolve_review 处理。
+- 成批数据：某个城市查不到东西时，用 import_data_source 一键导入公开地图数据（先用 list_data_sources 看有哪些、什么许可）；
+  手里有一批自己的地点时用 import_places 写成一个数据集。两者都在后台执行，用 get_import_status 查进度，完成后约 2 秒生效；
+  list_datasets 看已有的数据集。
 - 每次修改都记入变更日志（list_changes），带操作人，可追溯。
 - 密钥可能只授权了部分区域（get_service_info 的 caller.regions），超出范围的修改会被拒绝。"""
 
@@ -259,6 +263,30 @@ class McpServer:
             return out(m.resolve_review(a["id"], a["action"], a.get("lng"), a.get("lat"), coordsys=cs(a),
                                         actor=p.name, regions=p.regions), a)
 
+        def list_sources(_a, _p):
+            return eng.imports.catalog()
+
+        def import_source(a, p):
+            return eng.imports.start_sources(a.get("regions") or [], a.get("sources"), p.name, p.regions)
+
+        def import_places(a, p):
+            rows = a["rows"]
+            if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows) or len(rows) > MAX_ROWS:
+                raise EditError(f"rows 应为对象数组，最多 {MAX_ROWS} 行")
+            options = {k: a[k] for k in ("coordsys", "mode") if a.get(k)}
+            return eng.imports.import_rows(a["name"], rows, {"mode": "merge", "kind": "places", **options}, p.name, p.regions)
+
+        def import_status(a, p):
+            if a.get("id"):
+                return eng.imports.job(a["id"], p.name, p.regions)
+            return {"items": eng.imports.recent(5, p.name, p.regions)}
+
+        def list_sets(_a, p):
+            return {"items": eng.imports.datasets(p.name, p.regions)}
+
+        def delete_set(a, p):
+            return eng.imports.delete_dataset(a["name"], p.name, p.regions)
+
         def list_changes(a, p):
             return m.list_changes(int(a.get("offset") or 0), int(a.get("limit") or 20), a.get("op"),
                                   actor=p.name if p.scoped else None)
@@ -336,9 +364,38 @@ class McpServer:
                  {"id": {"type": "string"}, "action": {"type": "string", "enum": ["approve", "dismiss"]},
                   "lng": _LNG, "lat": _LAT, "coordsys": _COORDSYS},
                  resolve_review, ("id", "action"), role="admin", annotations=write),
-            Tool("list_changes", "变更日志", "在线编辑的变更记录（新的在前），含操作人、修改前后内容。",
+            # ---------------- 成批导入（admin）
+            Tool("list_data_sources", "数据源目录", "可以导入哪些数据：内容、来源、许可、注意事项，以及当前服务能不能导入。",
+                 {}, list_sources, role="admin", annotations=ro),
+            Tool("import_data_source", "一键导入公开数据",
+                 "下载指定地区的公开地图数据（边界、道路、小区、学校、地铁站、写字楼、商铺等），清洗后写入，再次导入即更新。"
+                 "一个城市约需 1~2 分钟，在后台执行，返回任务编号，用 get_import_status 查进度。",
+                 {"regions": {"type": "array", "items": {"type": "string"}, "maxItems": 30,
+                              "description": "省、市、区县的名称或编码，如 [\"深圳市\"]"},
+                  "sources": {"type": "array", "items": {"type": "string"},
+                              "description": "数据源（list_data_sources 里 auto 各项的 key），默认为全部常用数据源"}},
+                 import_source, role="admin", annotations={**write, "idempotentHint": True, "openWorldHint": True}),
+            Tool("import_places", "批量导入地点",
+                 f"把一批地点（最多 {MAX_ROWS} 行）写成一个数据集。同名数据集默认按 uid 更新、不删除旧数据；mode=replace 时整体替换。"
+                 "在后台执行，用 get_import_status 查进度。单个地点用 add_place。",
+                 {"name": {"type": "string", "description": "数据集名称，如“门店”"},
+                  "rows": {"type": "array", "minItems": 1, "maxItems": MAX_ROWS, "items": {
+                      "type": "object", "properties": {k: _PLACE_PROPS[k] for k in ("name", "alias", "address", "adcode", "lng", "lat")}
+                      | {"uid": {"type": "string", "description": "编号，再次导入时按它更新"}}},
+                           "description": "每行至少要有名称或地址，以及经纬度"},
+                  "coordsys": {**_COORDSYS, "description": "坐标系。不传时与库里的同名地点比对来判断，判断不了会报错"},
+                  "mode": {"type": "string", "enum": ["merge", "replace"], "default": "merge"}},
+                 import_places, ("name", "rows"), role="admin", annotations=write),
+            Tool("get_import_status", "导入进度", "一个导入任务的状态、进度和结果；不传 id 时返回最近的 5 个。",
+                 {"id": {"type": "string", "description": "任务编号"}}, import_status, role="admin", annotations=ro),
+            Tool("list_datasets", "数据集列表", "已有的数据来源：名称、类型、条数、许可、导入时间和操作人。",
+                 {}, list_sets, role="admin", annotations=ro),
+            Tool("delete_dataset", "删除数据集", "整体删除一个数据集，包括其中在线修改过的要素。在后台执行。",
+                 {"name": {"type": "string", "description": "数据集名称（list_datasets 结果里的 name）"}},
+                 delete_set, ("name",), role="admin", annotations={**write, "destructiveHint": True, "idempotentHint": True}),
+            Tool("list_changes", "变更日志", "在线编辑和导入的变更记录（新的在前），含操作人、修改前后内容。",
                  {"op": {"type": "string", "enum": ["place.upsert", "place.delete", "memory.upsert", "memory.delete",
-                                                    "review.resolve"]}, **_PAGE},
+                                                    "review.resolve", "dataset.import", "dataset.delete"]}, **_PAGE},
                  list_changes, role="admin", annotations=ro),
         ]
 
