@@ -60,6 +60,10 @@ class ReadOnly(EditError):
     status = 409
 
 
+class Unavailable(EditError):
+    status = 503
+
+
 class Forbidden(EditError):
     """超出密钥授权的数据范围（HTTP 403）。"""
 
@@ -231,6 +235,8 @@ class Writer:
             self.memory_delete(data["key"])
         elif op == "review.resolve":
             self.review_resolve(data["id"], data["status"], actor, ts)
+        elif op.startswith("dataset."):
+            raise NotFound("成批导入的数据不在变更日志里（重建时用 build --keep 带过来，或重新导入）")
         else:
             raise EditError(f"未知操作: {op}")
 
@@ -263,8 +269,15 @@ class DataManager:
 
     def __init__(self, engine: Engine):
         self.engine = engine
-        self.store = engine.store
-        self.indexer = PlaceIndexer(engine.admin, engine.boundaries)
+
+    # 数据文件被替换后引擎会换掉这些对象，每次都从引擎取，不在这里保存
+    @property
+    def store(self):
+        return self.engine.store
+
+    @property
+    def indexer(self) -> PlaceIndexer:
+        return self.engine.indexer
 
     @property
     def editable(self) -> bool:
@@ -430,27 +443,42 @@ class DataManager:
     # ------------------------------------------------------------ 写
     def _tx(self, fn, actor: str | None):
         """一次写入：一个事务内完成数据修改、变更日志、id 计数与版本号，提交后让本进程立即生效。"""
+        self.require_editable()
+        while True:
+            store, indexer = self.store, self.indexer
+            with store.write_lock:
+                db = store.writer()
+                db.execute("BEGIN IMMEDIATE")
+                # 拿到写锁后再确认文件没被换掉：导入、重建在替换文件时持有同一把锁，换掉后往旧文件里写会丢
+                stale = store.replaced()
+                try:
+                    if not stale:
+                        meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN ('place_seq', 'edit_version')"))
+                        seq = int(meta.get("place_seq") or db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM place")
+                                  .fetchone()[0])
+                        w = Writer(db, indexer, seq)
+                        result = fn(w)
+                        version = int(meta.get("edit_version") or 0) + 1
+                        db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                                       [("place_seq", str(w.next_id)), ("edit_version", str(version))])
+                        db.execute("COMMIT")
+                except BaseException:
+                    db.execute("ROLLBACK")
+                    raise
+                if stale:
+                    db.execute("ROLLBACK")
+            if stale:  # 加载新文件后重做
+                try:
+                    self.engine.reload()
+                except Exception as e:  # noqa: BLE001 新文件可能还没拷贝完，或版本不对
+                    raise Unavailable(f"数据文件刚被替换，新文件暂时无法加载，请稍后重试: {e}") from e
+                continue
+            self.engine.on_edit(version, w.roads)
+            return result
+
+    def require_editable(self) -> None:
         if not self.editable:
             raise ReadOnly("数据文件为只读模式：设置 GEOCODER_EDITABLE=1 并确保数据文件可写后重启服务")
-        store = self.store
-        with store.write_lock:
-            db = store.writer()
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN ('place_seq', 'edit_version')"))
-                seq = int(meta.get("place_seq") or db.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM place")
-                          .fetchone()[0])
-                w = Writer(db, self.indexer, seq)
-                result = fn(w)
-                version = int(meta.get("edit_version") or 0) + 1
-                db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)",
-                               [("place_seq", str(w.next_id)), ("edit_version", str(version))])
-                db.execute("COMMIT")
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
-        self.engine.on_edit(version, w.roads)
-        return result
 
     # 区划编码与坐标的粗校验：距该级行政区中心超过这个距离（米）时给出提示
     _WARN_DISTANCE = {2: 1_500_000, 4: 300_000, 6: 80_000}

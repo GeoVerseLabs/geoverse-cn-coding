@@ -2,7 +2,7 @@
 
 行政区判定按可用数据逐级退化：
 1. 有边界：STRtree 点落面（最准）；
-2. 无边界：周边 3 km 内已知要素按距离加权投票；
+2. 无边界，或该处没有边界覆盖（只导入了部分城市）：周边 3 km 内已知要素按距离加权投票；
 3. 都没有：最近的区县中心点（仅供参考，边界附近可能错）。
 """
 
@@ -44,9 +44,9 @@ class ReverseGeocoder:
 
     # ------------------------------------------------------------------ 内部
     def _reverse(self, lng: float, lat: float, radius: float, poi_limit: int) -> dict:
-        search_r = max(radius, 3000.0) if not self.boundaries else radius
-        near = self._nearby(lng, lat, search_r)
-        code, source = self._admin_code(lng, lat, near)
+        pip = self.boundaries.locate(lng, lat) if self.boundaries else None
+        near = self._nearby(lng, lat, radius if pip else max(radius, 3000.0))
+        code, source = self._admin_code(lng, lat, near, pip)
         levels = self.admin.lineage(code) if code else {}
         view = ParsedAddress(raw="", normalized="", chain=AdminChain(levels=levels, score=1.0) if levels else None)
         comps = view.admin_names()
@@ -99,16 +99,16 @@ class ReverseGeocoder:
         out.sort(key=lambda x: x[0])
         return out
 
-    def _admin_code(self, lng: float, lat: float, near: list[tuple[float, Place]]) -> tuple[str | None, str]:
-        if self.boundaries:
-            code = self.boundaries.locate(lng, lat)
-            if code is not None:
-                # 边界只到区县时，用 1 km 内同区县要素的乡镇编码细化
-                if len(code) < 9:
-                    town = self._vote(near, within=1000, prefix=code, min_len=9)
-                    if town:
-                        return town, "boundary+nearby"
-                return code, "boundary"
+    def _admin_code(self, lng: float, lat: float, near: list[tuple[float, Place]],
+                    pip: str | None) -> tuple[str | None, str]:
+        """pip 是边界点落面的结果；没有时依次退化为周边要素投票、最近的区县中心点。"""
+        if pip is not None:
+            # 边界只到区县时，用 1 km 内同区县要素的乡镇编码细化
+            if len(pip) < 9:
+                town = self._vote(near, within=1000, prefix=pip, min_len=9)
+                if town:
+                    return town, "boundary+nearby"
+            return pip, "boundary"
         code = self._vote(near, within=3000)
         if code:
             return code, "nearby"

@@ -6,6 +6,7 @@
 - 开启在线编辑（``editable``）时读连接去掉 immutable（才能看到新提交），写入走单独的写连接。
   用回滚日志而不是 WAL：每次提交都直接落在主文件里，之后以只读 / immutable 方式打开（含命令行工具、
   切回只读部署）不会漏掉修改；代价是提交的几毫秒内读请求需要等锁（busy_timeout 兜底）。
+- 成批导入（见 importer.py）不在原文件上写：在副本上完成后整体替换。``replaced`` 用来发现文件已被换掉。
 """
 
 from __future__ import annotations
@@ -61,6 +62,20 @@ CREATE TABLE review_state (id TEXT PRIMARY KEY, status TEXT NOT NULL, ts INTEGER
 CREATE INDEX idx_place_road ON place (road, district_code);
 CREATE VIRTUAL TABLE place_fts USING fts5 (region, name, addr, content='');
 CREATE VIRTUAL TABLE place_rtree USING rtree (id, min_lng, max_lng, min_lat, max_lat);
+"""
+# 数据集：成批导入的数据按名称管理（见 dataset.py）。旧版本建的数据文件没有这两张表，导入时补建，
+# 因此不改 SCHEMA_VERSION；读取时要容忍表不存在。
+DATASET_SCHEMA = """
+CREATE TABLE IF NOT EXISTS dataset (
+    name TEXT PRIMARY KEY,         -- 要素类数据集的名称即 place.source
+    kind TEXT NOT NULL,            -- places | roads | boundaries | memory | divisions
+    info TEXT NOT NULL,            -- JSON：标题、来源、许可、署名、区域、版本、坐标系、行数等
+    imported_at INTEGER NOT NULL,
+    actor TEXT
+);
+-- 没有 source 列的数据归属哪个数据集：确认结果的写法（memory）、边界的区划编码（boundary）
+CREATE TABLE IF NOT EXISTS dataset_item (kind TEXT NOT NULL, key TEXT NOT NULL, dataset TEXT NOT NULL,
+                                         PRIMARY KEY (kind, key)) WITHOUT ROWID;
 """
 # 建库导入完要素后再建（批量建索引比逐行维护快），见 build.Builder._index_uids
 UID_INDEX = "CREATE UNIQUE INDEX idx_place_uid ON place (uid)"
@@ -121,12 +136,22 @@ def region_tokens(code: str | None) -> str:
     return " ".join("r" + code[:n] for n in (2, 4, 6, 9) if len(code) >= n)
 
 
+def file_identity(path: str) -> tuple[int, int] | None:
+    """文件身份（设备号、inode）。路径相同而身份变了，说明文件被整体替换（重新建库、成批导入）。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
 class Store:
     """读访问。每个线程一个只读连接（sqlite3 连接不能跨线程共享）；在线编辑时另有一个写连接。"""
 
     def __init__(self, path: str, editable: bool = False, immutable: bool | None = None):
         self.path = path
         self.editable = editable
+        self.identity = file_identity(path)
         # immutable 只能用在没有任何进程写入的文件上；可能有在线编辑进程同时运行时传 immutable=False
         self.immutable = (not editable) if immutable is None else (immutable and not editable)
         self._local = threading.local()
@@ -141,6 +166,11 @@ class Store:
         if meta.get("schema_version") != SCHEMA_VERSION:
             raise RuntimeError(f"数据文件版本不匹配: {meta.get('schema_version')} != {SCHEMA_VERSION}"
                                "（用当前版本重新建库）")
+
+    def replaced(self) -> bool:
+        """数据文件是否已被换成另一个文件。已打开的连接仍指向旧文件，读得到完整的旧数据，但不能再往里写。"""
+        now = file_identity(self.path)
+        return now is not None and self.identity is not None and now != self.identity
 
     def conn(self) -> sqlite3.Connection:
         c = getattr(self._local, "conn", None)
@@ -221,15 +251,20 @@ class Store:
     # ------------------------------------------------------------ 空间查询
     def in_bbox(self, min_lng: float, min_lat: float, max_lng: float, max_lat: float,
                 kinds: tuple[str, ...] | None = None, limit: int = 2000) -> list[Place]:
+        """与矩形相交的要素，最多 limit 条；超过上限时取离矩形中心最近的（数据密集的城区里才会发生）。"""
         sql = (f"SELECT {_PLACE_COLS}, p.geom FROM place_rtree r JOIN place p ON p.id = r.id "
                "WHERE r.max_lng >= ? AND r.min_lng <= ? AND r.max_lat >= ? AND r.min_lat <= ?")
         args: list = [min_lng, max_lng, min_lat, max_lat]
         if kinds:
             sql += f" AND p.kind IN ({','.join('?' * len(kinds))})"
             args.extend(kinds)
-        sql += " LIMIT ?"
-        args.append(limit)
-        return [Place.from_row(r) for r in self.conn().execute(sql, args)]
+        c = self.conn()
+        rows = c.execute(sql + " LIMIT ?", [*args, limit]).fetchall()
+        if len(rows) >= limit:  # 空间索引按树的顺序返回，截断会漏掉最近的，改为按距离排序再取
+            x, y = (min_lng + max_lng) / 2, (min_lat + max_lat) / 2
+            near = (" ORDER BY max(r.min_lng - ?, 0, ? - r.max_lng) + max(r.min_lat - ?, 0, ? - r.max_lat) LIMIT ?")
+            rows = c.execute(sql + near, [*args, x, x, y, y, limit]).fetchall()
+        return [Place.from_row(r) for r in rows]
 
     def memory(self, keys: list[str]) -> tuple | None:
         """按归一化写法查历史确认结果，返回 (lng, lat, n, spread, adcode, key)。"""
@@ -241,6 +276,13 @@ class Store:
             if row:
                 return row
         return None
+
+    def datasets(self) -> list[tuple]:
+        """已导入数据集的登记信息：(name, kind, info, imported_at, actor)。没导入过时为空。"""
+        try:
+            return self.conn().execute("SELECT name, kind, info, imported_at, actor FROM dataset").fetchall()
+        except sqlite3.OperationalError:  # 旧版本建的数据文件没有这张表
+            return []
 
     def counts(self) -> dict[str, int]:
         c = self.conn()

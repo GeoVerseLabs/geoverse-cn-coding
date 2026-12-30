@@ -18,11 +18,13 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 import shapely
 from shapely.geometry import shape
+from shapely.geometry.base import BaseGeometry
 
 from . import coords
 from .admin import Admin, AdminIndex, load_admin_aliases, load_admin_csvs, load_alias_csv, native_code, short_names
@@ -31,7 +33,7 @@ from .colloquial import abbreviations
 from .geo import haversine
 from .normalize import normalize
 from .parser import AddressParser
-from .store import SCHEMA, SCHEMA_VERSION, UID_INDEX, region_tokens
+from .store import DATASET_SCHEMA, SCHEMA, SCHEMA_VERSION, UID_INDEX, region_tokens
 from .tokenizer import index_text
 
 log = logging.getLogger(__name__)
@@ -53,6 +55,8 @@ FIELD_ALIASES = {
     "alias": ("alias", "别名", "aliases", "short_name"),
     "coordsys": ("coordsys", "坐标系"),
 }
+# 点要素的类型。其他取值（数据里的“类型”列常常是“餐饮”“住宅”这类行业分类）不采用，按有没有名称判断
+POINT_KINDS = {"poi": "poi", "地点": "poi", "兴趣点": "poi", "address": "address", "门牌": "address", "地址": "address"}
 
 
 def _pick(row: dict, key: str):
@@ -74,6 +78,7 @@ class BuildInputs:
     roads: tuple[str, ...] = ()
     memory: tuple[str, ...] = ()  # 历史确认结果（签收坐标、人工核验、兜底审核通过）CSV/JSONL
     edits: tuple[str, ...] = ()  # 在线编辑的变更日志（cngeocoder edits export 导出的 JSONL），建库最后重放
+    keep: str | None = None  # 旧数据文件：把其中导入的数据集、在线编辑、确认结果带到新文件（见 dataset.carry_over）
     coordsys: str = "wgs84"
     simplify: float = 0.0001  # 边界简化容差（度，约 10 米）
 
@@ -124,6 +129,13 @@ def _uid(*parts) -> str:
     return h[:16]
 
 
+def _region_text(row: dict, address: str | None) -> str:
+    """省、市、区县列与地址拼成完整地址；地址里已经写了的层级不再重复。"""
+    address = str(address or "")
+    parts = [str(v) for v in (_pick(row, "province"), _pick(row, "city"), _pick(row, "district")) if v]
+    return "".join(v for v in dict.fromkeys(parts) if v not in address) + address
+
+
 class PlaceIndexer:
     """把一行 POI/门牌输入或一条道路转换成 place / place_fts / place_rtree 三张表的行。
 
@@ -148,7 +160,7 @@ class PlaceIndexer:
                     return c, None
             except ValueError:
                 pass
-        text = "".join(v for v in (_pick(row, "province"), _pick(row, "city"), _pick(row, "district"), address) if v)
+        text = _region_text(row, address)
         cand = None
         if text:
             parsed = self.parser.parse(text, alternatives=0)
@@ -198,7 +210,8 @@ class PlaceIndexer:
         if road_no:
             digits = "".join(ch if ch.isdigit() else " " for ch in road_no).split()
             road_no_num = int(digits[0]) if digits else None
-        kind = (_pick(row, "kind") or ("address" if road_no and not name else "poi")).lower()
+        kind = POINT_KINDS.get(str(_pick(row, "kind") or "").strip().lower()) or \
+            ("address" if road_no and not name else "poi")
         district = code[:6] if code and len(code) >= 6 else None
         weight = float(_pick(row, "weight") or 0)
         addr_detail = parsed.detail if parsed is not None else (normalize(address) if address else "")
@@ -241,6 +254,88 @@ class PlaceIndexer:
         return place, (pid, region_tokens(code), index_text(name), ""), (pid, minx, maxx, miny, maxy)
 
 
+def read_boundary(feature: dict, index: AdminIndex, coordsys: str = "wgs84",
+                  simplify: float = 0.0001) -> tuple[Admin, BaseGeometry]:
+    """边界要素 → (行政区, WGS84 面)。优先按区划编码认；没有编码时按名称认，重名且判断不了的不收。"""
+    props = feature.get("properties") or {}
+    if not feature.get("geometry"):
+        raise ValueError("缺少几何")
+    raw, a = _pick(props, "adcode"), None
+    if raw is not None:
+        a = index.by_code.get(native_code(raw))
+    if a is None:
+        name = str(_pick(props, "name") or "").strip()
+        chains = index.resolve(_region_text(props, name), top=2) if name else []
+        found = chains[0].finest if chains else None
+        if found is None or found.name != name or (len(chains) > 1 and chains[0].score - chains[1].score < 0.05):
+            raise ValueError(f"认不出行政区（编码 {raw or '无'}，名称 {name or '无'}）")
+        a = found
+    try:
+        geom = _transform_geom(shape(feature["geometry"]), props.get("coordsys") or coordsys)
+    except Exception as e:  # noqa: BLE001 shapely 对非法几何抛的异常类型不统一
+        raise ValueError(f"几何不合法: {e}") from e
+    if geom.geom_type not in ("Polygon", "MultiPolygon") or geom.is_empty:
+        raise ValueError("边界几何应为 Polygon / MultiPolygon")
+    if simplify:
+        geom = geom.simplify(simplify, preserve_topology=True)
+    if not geom.is_valid:
+        geom = shapely.make_valid(geom)
+    return a, geom
+
+
+def fill_center(a: Admin, geom: BaseGeometry) -> bool:
+    """没有中心点的行政区用边界的几何中心补上。"""
+    if a.lng is not None:
+        return False
+    c = geom.centroid
+    if not geom.contains(c):
+        c = geom.representative_point()
+    a.lng, a.lat = round(c.x, 6), round(c.y, 6)
+    return True
+
+
+def common_tokens(db: sqlite3.Connection) -> list[str]:
+    """高频 token（如“大厦”“小区”“大道”）倒排很长，查询时剔除可大幅降低检索开销。"""
+    total = db.execute("SELECT COUNT(*) FROM place").fetchone()[0]
+    min_df = max(2000, int(total * 0.003))
+    db.execute("CREATE VIRTUAL TABLE temp.fts_vocab USING fts5vocab(main, place_fts, 'row')")
+    rows = db.execute("SELECT term FROM temp.fts_vocab WHERE doc >= ? AND term NOT LIKE 'r%' "
+                      "ORDER BY doc DESC LIMIT 2000", (min_df,)).fetchall()
+    db.execute("DROP TABLE temp.fts_vocab")
+    return [r[0] for r in rows]
+
+
+def aggregate_memory(parser: AddressParser, rows: Iterable[dict], coordsys: str = "wgs84") -> list[tuple]:
+    """历史确认结果：同一写法的多次确认取中位点，离散度大的（多处签收）降低可信度。返回 memory 表的行。"""
+    groups: dict[str, list[tuple[float, float, float, str | None, str]]] = {}
+    for row in rows:
+        address = _pick(row, "address")
+        try:
+            lng, lat = float(_pick(row, "lng")), float(_pick(row, "lat"))
+            lng, lat = coords.to_wgs84(lng, lat, _pick(row, "coordsys") or coordsys)
+            w = float(row.get("count") or row.get("n") or 1)
+        except (TypeError, ValueError):
+            continue
+        if not address:
+            continue
+        p = parser.parse(address, alternatives=0)
+        adcode = p.district.code if p.district else p.region_code
+        for key in p.memory_keys():
+            groups.setdefault(key, []).append((lng, lat, w, adcode, address))
+    out = []
+    for key, pts in groups.items():
+        lngs = sorted(x for x, _, _, _, _ in pts)
+        lats = sorted(y for _, y, _, _, _ in pts)
+        mlng, mlat = lngs[len(lngs) // 2], lats[len(lats) // 2]
+        dists = sorted(haversine(mlng, mlat, x, y) for x, y, _, _, _ in pts)
+        spread = dists[len(dists) // 2]
+        n = int(round(sum(w for _, _, w, _, _ in pts)))
+        adcodes = [a for _, _, _, a, _ in pts if a]
+        adcode = max(set(adcodes), key=adcodes.count) if adcodes else None
+        out.append((key, mlng, mlat, n, round(spread, 1), adcode, pts[0][4]))
+    return out
+
+
 class Builder:
     def __init__(self, inp: BuildInputs):
         self.inp = inp
@@ -256,19 +351,29 @@ class Builder:
         db = sqlite3.connect(tmp)
         db.execute("PRAGMA journal_mode = OFF")
         db.execute("PRAGMA synchronous = OFF")
-        db.executescript(SCHEMA)
+        db.executescript(SCHEMA + DATASET_SCHEMA)
 
-        admins = load_admin_csvs(inp.admin_dir)
-        aliases = load_admin_aliases(inp.admin_dir)
+        kept = None
+        if inp.keep:
+            from .dataset import Kept
+
+            kept = Kept(inp.keep)
+        if kept and kept.has_divisions:  # 旧文件里更新过行政区划：沿用更新后的区划，不退回内置版本
+            admins, aliases = kept.admins(), kept.aliases()
+        else:
+            admins, aliases = load_admin_csvs(inp.admin_dir), load_admin_aliases(inp.admin_dir)
         for path in inp.aliases:
             aliases.extend(load_alias_csv(path))
         self.by_code = {a.code: a for a in admins}
+        index = AdminIndex(admins, aliases)
         # 中心点优先级：显式 --centroids > 区划目录自带 centroids.csv > 边界几何中心
         default_centroids = os.path.join(inp.admin_dir, "centroids.csv")
-        if os.path.exists(default_centroids):
+        if os.path.exists(default_centroids) and not (kept and kept.has_divisions):
             self._load_centroids((default_centroids,))
-        boundaries = self._load_boundaries(admins)
+        boundaries = self._load_boundaries(index)
         self._load_centroids(inp.centroids)
+        if kept:
+            boundaries.update(kept.boundaries(index))
         self.stats["admin_with_coord"] = sum(1 for a in admins if a.lng is not None)
         db.executemany("INSERT INTO admin VALUES (?,?,?,?,?,?,?)",
                        [(a.code, a.name, a.level, a.parent, a.lng, a.lat, boundaries.get(a.code)) for a in admins])
@@ -276,7 +381,6 @@ class Builder:
         self.stats["admin"] = len(admins)
         self.stats["boundary"] = len(boundaries)
 
-        index = AdminIndex(admins, aliases)
         bindex = BoundaryIndex.from_wkb(
             (c, self.by_code[c].level, wkb) for c, wkb in boundaries.items()) if boundaries else None
         self.indexer = PlaceIndexer(index, bindex, coordsys=inp.coordsys)
@@ -289,61 +393,58 @@ class Builder:
             next_id = self._load_roads(db, path, next_id)
         self._index_uids(db)
         if inp.memory:
-            self._load_memory(db, inp.memory)
+            rows = aggregate_memory(self.parser, (r for p in inp.memory for r in _iter_rows(p)), inp.coordsys)
+            db.executemany("INSERT OR REPLACE INTO memory VALUES (?,?,?,?,?,?,?)", rows)
+            self.stats["memory"] = len(rows)
+        edit_version = 0
+        if kept:
+            next_id = kept.carry_over(db, self.indexer, next_id)
+            self.stats["kept"] = kept.stats
+            edit_version = kept.edit_version + 1
         if inp.edits:
             from .edit import replay
 
             self.stats["edits"], next_id = replay(db, self.indexer, inp.edits, next_id)
 
         db.execute("INSERT INTO place_fts(place_fts) VALUES ('optimize')")
-        common = self._common_tokens(db)
+        common = common_tokens(db)
+        self.stats["common_tokens"] = len(common)
         meta = {
             "schema_version": SCHEMA_VERSION,
+            "data_id": uuid.uuid4().hex,  # 每次整体生成都不同，服务据此判断数据文件是否真的换了
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "coordsys": "wgs84",
             "admin_source": os.path.abspath(inp.admin_dir),
             "stats": json.dumps(self.stats, ensure_ascii=False),
             "common_tokens": json.dumps(common, ensure_ascii=False),
             "place_seq": str(next_id),  # 下一个要素 id；在线编辑只增不复用（全文索引里删除的旧 id 不能被新要素占用）
-            "edit_version": "0",
+            "edit_version": str(edit_version),
         }
         db.executemany("INSERT INTO meta VALUES (?,?)", list(meta.items()))
         db.commit()
         db.execute("ANALYZE")
         db.execute("VACUUM")
         db.close()
-        os.replace(tmp, inp.out)  # 原子替换，在线服务滚动重启即可切换数据
+        if kept:
+            kept.close()
+        os.replace(tmp, inp.out)  # 原子替换，在线服务约 1 秒后发现并重新加载
         self.stats["seconds"] = round(time.time() - t0, 1)
         log.info("build done: %s", self.stats)
         return self.stats
 
     # ----------------------------------------------------------------- 行政区
-    def _load_boundaries(self, admins: list[Admin]) -> dict[str, bytes]:
+    def _load_boundaries(self, index: AdminIndex) -> dict[str, bytes]:
         out: dict[str, bytes] = {}
         for path in self.inp.boundaries:
             for f in _iter_geojson(path):
-                props = f.get("properties") or {}
-                raw = _pick(props, "adcode")
-                if raw is None or not f.get("geometry"):
-                    continue
                 try:
-                    code = native_code(raw)
-                except ValueError:
+                    a, geom = read_boundary(f, index, self.inp.coordsys, self.inp.simplify)
+                except ValueError as e:
+                    self.stats["boundary_skipped"] = self.stats.get("boundary_skipped", 0) + 1
+                    log.debug("skip boundary in %s: %s", path, e)
                     continue
-                a = self.by_code.get(code)
-                if a is None:
-                    continue
-                geom = _transform_geom(shape(f["geometry"]), props.get("coordsys") or self.inp.coordsys)
-                if self.inp.simplify:
-                    geom = geom.simplify(self.inp.simplify, preserve_topology=True)
-                if not geom.is_valid:
-                    geom = shapely.make_valid(geom)
-                c = geom.centroid
-                if not geom.contains(c):
-                    c = geom.representative_point()
-                if a.lng is None:
-                    a.lng, a.lat = round(c.x, 6), round(c.y, 6)
-                out[code] = shapely.to_wkb(geom)
+                fill_center(a, geom)
+                out[a.code] = shapely.to_wkb(geom)
         return out
 
     def _load_centroids(self, paths: tuple[str, ...]) -> None:
@@ -411,49 +512,6 @@ class Builder:
         self._flush(db, place_rows, fts_rows, rtree_rows)
         self.stats["roads"] = self.stats.get("roads", 0) + n
         return next_id
-
-    def _common_tokens(self, db: sqlite3.Connection) -> list[str]:
-        """高频 token（如“大厦”“小区”“大道”）倒排很长，查询时剔除可大幅降低检索开销。"""
-        total = self.stats.get("places", 0) + self.stats.get("roads", 0)
-        min_df = max(2000, int(total * 0.003))
-        db.execute("CREATE VIRTUAL TABLE temp.fts_vocab USING fts5vocab(main, place_fts, 'row')")
-        rows = db.execute("SELECT term FROM temp.fts_vocab WHERE doc >= ? AND term NOT LIKE 'r%' "
-                          "ORDER BY doc DESC LIMIT 2000", (min_df,)).fetchall()
-        db.execute("DROP TABLE temp.fts_vocab")
-        self.stats["common_tokens"] = len(rows)
-        return [r[0] for r in rows]
-
-    def _load_memory(self, db: sqlite3.Connection, paths: tuple[str, ...]) -> None:
-        """历史确认结果：同一写法的多次确认取中位点，离散度大的（多处签收）降低可信度。"""
-        groups: dict[str, list[tuple[float, float, float, str | None, str]]] = {}
-        for path in paths:
-            for row in _iter_rows(path):
-                address = _pick(row, "address")
-                try:
-                    lng, lat = float(_pick(row, "lng")), float(_pick(row, "lat"))
-                except (TypeError, ValueError):
-                    continue
-                if not address:
-                    continue
-                lng, lat = coords.to_wgs84(lng, lat, _pick(row, "coordsys") or self.inp.coordsys)
-                w = float(row.get("count") or row.get("n") or 1)
-                p = self.parser.parse(address, alternatives=0)
-                adcode = p.district.code if p.district else p.region_code
-                for key in p.memory_keys():
-                    groups.setdefault(key, []).append((lng, lat, w, adcode, address))
-        rows = []
-        for key, pts in groups.items():
-            lngs = sorted(x for x, _, _, _, _ in pts)
-            lats = sorted(y for _, y, _, _, _ in pts)
-            mlng, mlat = lngs[len(lngs) // 2], lats[len(lats) // 2]
-            dists = sorted(haversine(mlng, mlat, x, y) for x, y, _, _, _ in pts)
-            spread = dists[len(dists) // 2]
-            n = int(round(sum(w for _, _, w, _, _ in pts)))
-            adcodes = [a for _, _, _, a, _ in pts if a]
-            adcode = max(set(adcodes), key=adcodes.count) if adcodes else None
-            rows.append((key, mlng, mlat, n, round(spread, 1), adcode, pts[0][4]))
-        db.executemany("INSERT OR REPLACE INTO memory VALUES (?,?,?,?,?,?,?)", rows)
-        self.stats["memory"] = len(rows)
 
     @staticmethod
     def _flush(db, place_rows: list, fts_rows: list, rtree_rows: list) -> None:
