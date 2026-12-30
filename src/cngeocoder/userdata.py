@@ -444,17 +444,19 @@ def import_file(db_path: str, spec: FileSpec, actor: str | None = None, report: 
         total = sum(1 for _ in t.rows())
         reader = Reader(kind, found, system, name)
         w = s.writer(name, replace=spec.mode == "replace", regions=regions)
-        rows = progress(t.rows(), report, f"写入 {name}", total)
-        if kind == "memory":
-            w.add_memory(((line, reader(v, g)[0]) for _, (line, v, g) in rows), system)
-        else:
-            for _, (line, values, g) in rows:
+
+        def rows():
+            for _, (line, values, g) in progress(t.rows(), report, f"写入 {name}", total):
                 try:
-                    row, geom = reader(values, g)
+                    yield line, *reader(values, g)
                 except ValueError as e:
                     w.count["rows"] += 1
                     w.skip(line, str(e))
-                    continue
+
+        if kind == "memory":
+            w.add_memory(((line, row) for line, row, _ in rows()), system)
+        else:
+            for line, row, geom in rows():
                 if kind == "places":
                     w.add_point(row, line)
                 elif kind == "roads":
@@ -466,5 +468,7 @@ def import_file(db_path: str, spec: FileSpec, actor: str | None = None, report: 
         if not stats["written"] and not stats["kept_edits"]:
             why = "、".join(f"{k} {n} 行" for k, n in stats["reasons"].items()) or "文件里没有数据"
             raise EditError(f"没有可以写入的行（{why}），数据没有改动")
+        if kind == "boundaries":
+            s.load_index()  # 提交时按新的边界给没有归属的要素补上行政区
         return {"datasets": [{"name": name, "title": name, "kind": kind, "coordsys": system, **stats}], **s.commit()}
 

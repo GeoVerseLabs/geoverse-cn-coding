@@ -222,7 +222,7 @@ def delete_dataset(db: sqlite3.Connection, name: str, parser: AddressParser) -> 
     _drop_places(db, ids)
     n = len(ids) + _drop_items(db, name, parser)
     db.execute("DELETE FROM dataset WHERE name = ?", (name,))
-    return {"name": name, "rows": n, **(json.loads(row[1]) if row else {})}
+    return {**(json.loads(row[1]) if row else {}), "name": name, "rows": n}
 
 
 class KnownNames:
@@ -238,7 +238,7 @@ class KnownNames:
                           "AND p.kind = 'poi' AND p.name IS NOT NULL", (bbox[0], bbox[2], bbox[1], bbox[3]))
         for source, name, alias, lng, lat in rows:
             if not (source or "").startswith(skip_sources):
-                for n in (name, *(alias or "").split("|")):
+                for n in (name, *(alias.split("|") if alias else ())):
                     self.names.setdefault(n, []).append((lng, lat, source or ""))
 
     def settle(self, source: str, names: Iterable[str | None]) -> None:
@@ -251,7 +251,7 @@ class KnownNames:
 
     def has(self, name: str | None, lng: float, lat: float) -> bool:
         return name in self.settled or any(haversine(lng, lat, x, y) <= self.radius
-                                           for x, y, _ in self.names.get(name or "", ()))
+                                           for x, y, _ in self.names.get(name, ()))
 
 
 class DatasetWriter:

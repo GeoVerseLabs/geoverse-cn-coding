@@ -60,15 +60,17 @@ class Pack:
     def __init__(self, path: str):
         try:
             self.zip = zipfile.ZipFile(path)
-            manifest = json.loads(self.zip.read("manifest.json"))
-        except (zipfile.BadZipFile, KeyError, ValueError, OSError) as e:
+            if sum(i.file_size for i in self.zip.infolist()) > MAX_UNPACKED:
+                raise EditError(f"数据包解压后超过 {MAX_UNPACKED >> 30} GB，请分地区生成")
+            manifest = json.loads(self.zip.open("manifest.json").read(MAX_RECORD))
+        except EditError:
+            raise
+        except (zipfile.BadZipFile, KeyError, ValueError, OSError, RecursionError) as e:
             raise EditError("不是有效的数据包（应为 cngeocoder fetch 生成的 .zip 文件）") from e
         if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
             raise EditError("不是 cngeocoder 数据包")
         if manifest.get("version") != VERSION:
             raise EditError(f"数据包格式版本是 {manifest.get('version')}，当前程序支持 {VERSION}，请用相同版本的程序生成")
-        if sum(i.file_size for i in self.zip.infolist()) > MAX_UNPACKED:
-            raise EditError(f"数据包解压后超过 {MAX_UNPACKED >> 30} GB，请分地区生成")
         self.manifest = manifest
         self.datasets: list[dict] = manifest.get("datasets") or []
         files = set(self.zip.namelist())
@@ -98,10 +100,12 @@ class Pack:
 
 def _valid(d) -> bool:
     """清单里一个数据集的必要信息是否齐全。"""
-    return (isinstance(d, dict) and d.get("kind") in KINDS and _NAME.fullmatch(str(d.get("name"))) is not None
-            and isinstance(d.get("file"), str) and isinstance(d.get("rows"), int)
-            and isinstance(d.get("region") or {}, dict)
-            and (d.get("bbox") is None or len(d["bbox"]) == 4 and all(isinstance(v, (int, float)) for v in d["bbox"])))
+    if not isinstance(d, dict):
+        return False
+    box = d.get("bbox")
+    return (d.get("kind") in KINDS and _NAME.fullmatch(str(d.get("name"))) is not None
+            and isinstance(d.get("file"), str) and isinstance(d.get("rows"), int) and isinstance(d.get("region") or {}, dict)
+            and (box is None or isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box)))
 
 
 def is_pack(path: str) -> bool:

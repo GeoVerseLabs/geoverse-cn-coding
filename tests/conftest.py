@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
 
 import pytest
 
@@ -104,9 +105,9 @@ def fixture_dir(tmp_path_factory):
     return d
 
 
-def _build(fixture_dir, out, boundaries: bool) -> str:
+def _build(fixture_dir, out, boundaries: bool, admin_dir: str = ADMIN_DIR) -> str:
     build(BuildInputs(
-        admin_dir=ADMIN_DIR, out=str(out),
+        admin_dir=admin_dir, out=str(out),
         places=(str(fixture_dir / "places.csv"),), roads=(str(fixture_dir / "roads.geojson"),),
         centroids=(str(fixture_dir / "centroids.csv"),),
         memory=(str(fixture_dir / "memory.csv"), str(fixture_dir / "feedback.jsonl")),
@@ -157,10 +158,38 @@ def base_db(fixture_dir, tmp_path_factory) -> str:
 
 @pytest.fixture
 def editable_db(base_db, tmp_path) -> str:
-    import shutil
-
     out = tmp_path / "edit.db"
     shutil.copy(base_db, out)
+    return str(out)
+
+
+# 导入的每一步都要重新加载区划。用全国 4.4 万条的库，几十个导入测试要跑一分多钟，所以另备一份只含几个省市的
+MINI_PROVINCES = ("11", "22", "31", "44")
+
+
+@pytest.fixture(scope="session")
+def mini_admin_dir(tmp_path_factory) -> str:
+    out = tmp_path_factory.mktemp("mini") / "admin"
+    out.mkdir()
+    for name in os.listdir(ADMIN_DIR):
+        with open(os.path.join(ADMIN_DIR, name), encoding="utf-8") as f:
+            header, *rows = [ln for ln in f if not ln.startswith("#")]
+        col = header.strip().split(",").index("adcode" if "adcode" in header else "code")
+        kept = [r for r in rows if r.split(",")[col].strip('"').startswith(MINI_PROVINCES)]
+        (out / name).write_text(header + "".join(kept), encoding="utf-8")
+    return str(out)
+
+
+@pytest.fixture(scope="session")
+def mini_base(fixture_dir, mini_admin_dir, tmp_path_factory) -> str:
+    return _build(fixture_dir, tmp_path_factory.mktemp("mini_db") / "g.db", True, mini_admin_dir)
+
+
+@pytest.fixture
+def mini_db(mini_base, tmp_path) -> str:
+    """内容与 editable_db 相同，只是区划少，供导入测试改写。"""
+    out = tmp_path / "mini.db"
+    shutil.copy(mini_base, out)
     return str(out)
 
 
