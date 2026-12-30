@@ -140,7 +140,7 @@ def test_missing_parts(cli, shops, monkeypatch, tmp_path):
     assert code == 1 and "cngeocoder build" in err
     monkeypatch.setattr(jobs, "find_spec", lambda _name: None)
     code, _, err = cli("import", "--region", "深圳市")
-    assert code == 1 and "cngeocoder[sources]" in err
+    assert code == 1 and "pip install pyarrow" in err
 
 
 def test_ctrl_c(cli, fetched, monkeypatch):

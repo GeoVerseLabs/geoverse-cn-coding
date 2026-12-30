@@ -426,7 +426,7 @@ def test_pyarrow_is_optional(monkeypatch):
     with pytest.raises(SourceError, match="cngeocoder fetch"):
         overture.Overture()
     monkeypatch.setattr(jobs, "find_spec", lambda _name: None)
-    assert "cngeocoder\\[sources\\]".replace("\\", "") in jobs.missing_dependency(DEFAULT)
+    assert "pip install pyarrow" in jobs.missing_dependency(DEFAULT)
     assert jobs.missing_dependency(["divisions"]) is None
 
 

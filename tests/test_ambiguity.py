@@ -220,3 +220,22 @@ def test_place_far_from_the_written_town(tmp_path_factory):
     assert best(e, "北京市海淀区温泉镇云帆咖啡")["confidence"] < 0.6
     assert best(e, "北京市海淀区中关村街道星光书店")["confidence"] > 0.8
     assert best(e, "北京市海淀区温泉镇晨曦大厦")["confidence"] > 0.8  # 不知道它在哪个乡镇，不好判断
+
+
+def test_sublocation_does_not_crowd_out_the_place(tmp_path):
+    """“工体北门”：几十个“北门××店”“工体北路××号院”都比别名是“工体”的体育场多对上几个字，不能把它挤出候选。"""
+    stadium = {"name": "晨光体育场", "alias": "工体", "lng": 116.44, "lat": 39.93, "adcode": "110105"}
+    names = [f"北门{i}店" for i in range(25)] + [f"工体北路{i}号院" for i in range(30)] + [f"晴空{i}书屋" for i in range(100)]
+    others = [{"name": n, "lng": 116.43, "lat": 39.90 + i * 0.0005, "adcode": "110105"} for i, n in enumerate(names)]
+    e = Engine(Settings(db_path=small_db(str(tmp_path), [*others, stadium])))
+    r = best(e, "北京市朝阳区工体北门")
+    assert r["matched"]["name"] == "晨光体育场" and r["confidence"] > 0.8
+
+
+def test_name_carrying_the_written_road_wins(tmp_path):
+    """写了“长安路红旗小区”，名称里带着这个路名的，比别处只有后半截相同的“红旗小区”可信。"""
+    e = Engine(Settings(db_path=small_db(str(tmp_path), [
+        {"name": "红旗小区", "lng": 116.455, "lat": 39.92, "adcode": "110105", "weight": 2},
+        {"name": "长安路红旗小区", "lng": 116.44, "lat": 39.92, "adcode": "110105"}])))
+    r = best(e, "北京市朝阳区长安路红旗小区")
+    assert r["matched"]["name"] == "长安路红旗小区" and r["confidence"] > 0.8 and "alternatives" not in r

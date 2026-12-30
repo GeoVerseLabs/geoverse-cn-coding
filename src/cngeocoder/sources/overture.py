@@ -4,7 +4,7 @@
 先用目录（STAC）里的文件范围选文件，再用文件内的行组统计选行组，最后先读小列筛出命中的行，
 有命中才下载几何列。一个城市通常只需几十到两百 MB。
 
-需要 pyarrow（pip install "cngeocoder[sources]"）；导入已经生成的数据包则不需要。
+需要 pyarrow（可选依赖组 sources）；导入已经生成的数据包则不需要。
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ class Overture:
             import pyarrow.compute  # noqa: F401
             import pyarrow.parquet  # noqa: F401
         except ImportError as e:
-            raise SourceError('下载 Overture 数据需要 pyarrow：pip install "cngeocoder[sources]"；'
+            raise SourceError("下载 Overture 数据需要 pyarrow：pip install pyarrow；"
                               "或者在装了它的机器上用 cngeocoder fetch 生成数据包，拿到这里导入（导入不需要 pyarrow）") from e
         self.http = http or Http()
         self.tick = tick  # 每处理完一个行组调用一次，用来报告进度、响应取消

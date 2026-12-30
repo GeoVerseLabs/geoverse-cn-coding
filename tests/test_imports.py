@@ -263,7 +263,7 @@ def test_without_pyarrow(svc, inline, fetched, monkeypatch):
     status = get(svc, "/v1/admin/sources").json()["import"]
     assert status["enabled"] and "pyarrow" in status["sources_reason"]
     r = post(svc, SOURCES, {"regions": ["深圳市"]})
-    assert r.status_code == 400 and "cngeocoder[sources]" in r.json()["detail"]
+    assert r.status_code == 400 and "pip install pyarrow" in r.json()["detail"]
     assert imported(svc)["status"] == "done"
 
 

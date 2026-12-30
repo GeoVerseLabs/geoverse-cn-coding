@@ -99,6 +99,19 @@ def test_coordsys_by_comparison(check, system):
     assert check("b.csv", rows[:5])["coordsys"]["value"] is None
 
 
+def test_coordsys_ignores_imported_files(load, tmp_path):
+    """第一次选错了坐标系，再传同一份文件时，不能拿写错的那份来印证。"""
+    def again(name, eng):
+        return inspect(FileSpec(path=str(tmp_path / name)), eng.indexer, eng.store.conn(), None, "me")["coordsys"]
+
+    rows = [["名称", "经度", "纬度"]] + [[n, *coords.from_wgs84(x, y, "gcj02")] for n, x, y in KNOWN]
+    _, eng = load("a.csv", rows, coordsys="wgs84")
+    assert again("a.csv", eng)["value"] == "gcj02"
+    # 同名地点全都来自自己导入的文件：不下结论
+    _, eng = load("b.csv", [rows[0]] + [[f"自有网点{i}号", 116.3 + i * 0.01, 39.9] for i in range(8)], coordsys="wgs84")
+    assert again("b.csv", eng)["value"] is None
+
+
 def test_coordsys_by_column(check):
     row = ["甲", 116.3, 39.96]
     assert check("a.csv", [["名称", "经度(GCJ02)", "纬度(GCJ02)"], row])["coordsys"]["value"] == "gcj02"

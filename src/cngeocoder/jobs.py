@@ -271,7 +271,7 @@ def missing_dependency(keys: list[str] | tuple[str, ...]) -> str | None:
     from .sources import BY_KEY
 
     if any(k in BY_KEY and BY_KEY[k].regional for k in keys) and find_spec("pyarrow") is None:
-        return ("获取开放地图数据需要 pyarrow，请运行 pip install 'cngeocoder[sources]'。"
+        return ("获取开放地图数据需要 pyarrow，请运行 pip install pyarrow。"
                 "也可以在另一台装好的机器上用 cngeocoder fetch 生成数据包，再上传导入")
     return None
 

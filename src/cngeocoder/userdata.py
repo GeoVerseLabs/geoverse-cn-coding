@@ -366,6 +366,7 @@ def compare_coordsys(kind: str, parsed: list, indexer: PlaceIndexer, db: sqlite3
 
     三种坐标系彼此相差约 500 米到 1 公里，同一个地点在两份数据里通常只差几十米，几个样本就能区分。
     """
+    own = _file_datasets(db)
     systems = ("wgs84", "gcj02", "bd09")
     dists: dict[str, list[float]] = {s: [] for s in systems}
     step = max(1, len(parsed) // limit)
@@ -380,7 +381,7 @@ def compare_coordsys(kind: str, parsed: list, indexer: PlaceIndexer, db: sqlite3
             lng, lat = r.get("lng"), r.get("lat")
         if lng is None or lat is None or coords.out_of_china(lng, lat):
             continue
-        near = _same_named(kind, r, lng, lat, indexer, db)
+        near = _same_named(kind, r, lng, lat, indexer, db, own)
         if not near:
             continue
         for s in systems:
@@ -394,8 +395,18 @@ def compare_coordsys(kind: str, parsed: list, indexer: PlaceIndexer, db: sqlite3
     return (best, n, med[best]) if med[best] < 150 and med[best] * 2.5 < med[second] else None
 
 
-def _same_named(kind: str, r: dict, lng: float, lat: float, indexer: PlaceIndexer, db: sqlite3.Connection) -> list:
-    """附近约 3 公里内同名的地点（坐标）和道路（线）。"""
+def _file_datasets(db: sqlite3.Connection) -> set[str]:
+    """从文件导入的数据集。它们的坐标系也是当时选的，万一选错了，拿来核对只会把错的再印证一遍。"""
+    try:
+        rows = db.execute("SELECT name, info FROM dataset").fetchall()
+    except sqlite3.OperationalError:  # 旧版本建的数据文件
+        return set()
+    return {name for name, info in rows if json.loads(info).get("origin", "file") == "file"}
+
+
+def _same_named(kind: str, r: dict, lng: float, lat: float, indexer: PlaceIndexer, db: sqlite3.Connection,
+                exclude: set[str]) -> list:
+    """附近约 3 公里内同名的地点（坐标）和道路（线），不看 exclude 里的数据集。"""
     box = (lng - 0.03, lng + 0.03, lat - 0.03, lat + 0.03)
     names = {str(r["name"])} if r.get("name") else set()
     road = r.get("road")
@@ -405,12 +416,13 @@ def _same_named(kind: str, r: dict, lng: float, lat: float, indexer: PlaceIndexe
         road = indexer.parser.parse(_region_text(r, r["address"]), alternatives=0).road
     if not names and not road:
         return []
-    rows = db.execute("SELECT p.kind, p.name, p.lng, p.lat, p.geom FROM place_rtree x JOIN place p ON p.id = x.id "
+    rows = db.execute("SELECT p.kind, p.source, p.lng, p.lat, p.geom FROM place_rtree x JOIN place p ON p.id = x.id "
                       "WHERE x.max_lng >= ? AND x.min_lng <= ? AND x.max_lat >= ? AND x.min_lat <= ? "
                       "AND p.name IN (?, ?)", (*box, next(iter(names), ""), road or ""))
     out = []
-    for k, _, x, y, geom in rows:
-        out.append(shapely.from_wkb(geom) if k == "road" and geom else (x, y))
+    for k, source, x, y, geom in rows:
+        if source not in exclude:
+            out.append(shapely.from_wkb(geom) if k == "road" and geom else (x, y))
     return out
 
 

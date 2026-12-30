@@ -83,7 +83,7 @@ OTHERS = (
      "license": "WTFPL", "homepage": "https://github.com/modood/Administrative-divisions-of-China"},
     {"key": "aliases", "mode": "builtin", "title": "区划旧名与别称", "what": "撤县设区等历史旧名，以及简称、俗称",
      "license": "CC0-1.0（旧名）", "homepage": "https://github.com/yescallop/areacodes"},
-    {"key": "centroids", "mode": "builtin", "title": "行政区中心点", "what": "约 3.8 万个省、市、县、乡中心点",
+    {"key": "centroids", "mode": "builtin", "title": "行政区中心点", "what": "约 3.9 万个省、市、县、乡中心点",
      "license": "ODbL-1.0", "homepage": "https://docs.overturemaps.org/guides/divisions/"},
     {"key": "own", "mode": "manual", "title": "自有业务数据",
      "what": "门店、网点、客户地址、签收坐标。对命中率帮助最大，也最符合自己的使用场景",
