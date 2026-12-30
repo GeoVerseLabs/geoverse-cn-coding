@@ -9,3 +9,13 @@ data/ 目录下的数据文件有各自的来源与许可，不随代码许可�
 - data/admin/extra.csv、history_aliases.csv：国家地名信息库、民政部，经 yescallop/areacodes 整理，CC0 1.0。
 - data/admin/centroids.csv：Overture Maps Foundation divisions 主题（源自 OpenStreetMap），
   ODbL 1.0，© OpenStreetMap contributors, Overture Maps Foundation。
+- data/admin/aliases.csv、nicknames.csv，data/sample/、data/eval/：人工整理，随仓库许可。
+
+以下数据不随代码和镜像分发，由使用方通过 cngeocoder import / fetch 或管理界面自行下载导入，
+对外提供服务或再分发时须遵守各自的许可，详见 docs/data-sources.md：
+- 行政区边界、道路、地标、楼宇：Overture Maps Foundation（源自 OpenStreetMap），
+  ODbL 1.0，© OpenStreetMap contributors, Overture Maps Foundation。
+- 商业与服务地点：Overture Maps Foundation places 主题（Meta、Microsoft、Foursquare 等），
+  CDLA-Permissive-2.0 / Apache-2.0。
+- 乡级行政区划更新：中国行政区划数据集（持续更新版），https://github.com/nbsetsail/real-china-division，
+  CC BY 4.0。

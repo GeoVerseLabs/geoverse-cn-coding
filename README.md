@@ -4,10 +4,11 @@
 按《地址解析与逆地理编码落地方案（国内 / 海外）》中的国内方案实现，并针对执行效率和部署简易性做了技术选型：
 **一个 Python 进程 + 一个 SQLite 数据文件**，不依赖 Elasticsearch、PostGIS、Redis。
 
-- 全国省 / 市 / 区县 / 乡镇四级区划词典、1,015 条历史旧名、3.8 万个区划中心点内置，开箱即可做地址标准化和区划级定位；
+- 全国省 / 市 / 区县 / 乡镇四级区划词典、995 条历史旧名、3.9 万个区划中心点内置，开箱即可做地址标准化和区划级定位；
+- **数据导入**：道路、小区、学校、地铁站、写字楼、商铺等公开数据选城市一键导入，自己的 Excel、CSV、GeoJSON 直接上传，服务不用停，见 [docs/import.md](docs/import.md)；
 - 百万级 POI 下，单线程解析 0.08 ms、门牌 0.32 ms、POI 0.54 ms、逆地理 0.27 ms；
 - 一个 Docker 镜像即可部署，私有化或离线环境把镜像和 `.db` 文件拷过去就能运行；
-- 数据可在线维护：管理界面 `/admin`、管理 API、MCP 工具三种入口，修改立即生效并记入可重放的变更记录；
+- 数据可在线维护：管理界面 `/admin`、管理 API、MCP 工具三种入口，单条修改立即生效并记入可重放的变更记录；
 - 内置 API Key 鉴权（read / write / admin 三级角色 + 限流），agent 可通过 MCP（HTTP 或 stdio）查询和维护数据。
 
 选型理由、与参考方案的差异和升级条件见 [docs/tech-selection.md](docs/tech-selection.md)；全部文档见 [docs/README.md](docs/README.md)。
@@ -35,7 +36,7 @@
 
 繁体、行政区错别字（海定区）、城市别称（魔都）、简称俗称（北大、工体）、子位置（南广场、B出口）、省略写法（腾讯大厦）、方位描述（往东 500 米、XX 对面的 YY）、交叉口都有专门处理。每个结果带 `signals` 说明置信度来源；多地同名时给出 `alternatives`。业务确认过的写法可通过 `POST /v1/feedback` 回流，下次建库后直接命中。
 
-在口语化评测集上，与改动前相比：高置信度正确率 80% → 100%，负样本（数据中没有的地点）拒绝率 85.7% → 100%（样本量小，详见 [docs/colloquial.md](docs/colloquial.md)）。
+在口语化评测集上，与没有这些处理时相比：高置信度且正确 80% → 93.3%，高置信度但错误 3 条 → 0 条，负样本（数据中没有的地点）拒绝率 85.7% → 100%。样本量小，用真实城市数据做的留出评测见 [docs/colloquial.md](docs/colloquial.md)。
 
 ## 架构
 
@@ -59,10 +60,15 @@ flowchart LR
     U["管理界面 /admin<br/>管理 API"] --> M["DataManager<br/>写入 + 变更记录"]
     AG["agent（MCP）"] --> M
   end
+  subgraph imports["数据导入"]
+    S1["公开数据<br/>Overture / OSM、民政部口径区划"] --> J["导入任务<br/>在副本上写入"]
+    S2["自己的文件<br/>Excel、CSV、GeoJSON"] --> J
+  end
   F -.->|"只读 mmap"| G
   F -.->|"只读 mmap"| R
   M -->|"GEOCODER_EDITABLE=1"| F
-  M -.->|"edits export → build --edits"| B
+  J -->|"整体替换，自动加载"| F
+  F -.->|"build --keep 带走导入与在线编辑"| B
 ```
 
 所有请求先过 API Key 鉴权（`auth.py`）：认证 → 角色授权 → 限流，调用方名称记入变更记录。
@@ -79,11 +85,15 @@ flowchart LR
 | `reverse.py` / `boundary.py` | 逆向：点落面、周边投票、最近道路、方位描述 |
 | `coords.py` | WGS84 / GCJ-02 / BD-09 互转 |
 | `fallback/tianditu.py` | 天地图兜底（配额、熔断） |
-| `build.py` | 离线建库 ETL；`PlaceIndexer` 与在线编辑共用 |
+| `build.py` | 离线建库 ETL；`PlaceIndexer` 与在线编辑、导入共用 |
+| `sources/` | 数据源目录；下载并清洗 Overture Maps、乡级区划更新；生成数据包 |
+| `tabular.py` / `userdata.py` | 读取 Excel、CSV、JSON、GeoJSON，识别列名和坐标系；检查并导入用户的文件 |
+| `dataset.py` / `importer.py` | 数据集的写入、更新、删除；在副本上写入后替换数据文件 |
+| `jobs.py` / `imports.py` / `api_imports.py` | 后台导入任务、权限检查、HTTP 接口 |
 | `edit.py` | 在线数据维护：要素与确认结果增删改、待审核队列、变更记录与重放 |
 | `auth.py` | API Key 鉴权、角色、限流 |
 | `mcp_server.py` | MCP 服务（Streamable HTTP + stdio） |
-| `api.py` / `cli.py` / `static/admin.html` | HTTP API、命令行、管理界面 |
+| `api.py` / `cli.py`、`cli_data.py` / `static/admin.html` | HTTP API、命令行、管理界面 |
 
 ## 数据管理、鉴权与 MCP
 
@@ -96,6 +106,7 @@ claude mcp add --transport http cngeocoder http://127.0.0.1:8000/mcp --header "A
 
 | 文档 | 内容 |
 |---|---|
+| [docs/import.md](docs/import.md) | 一键导入公开数据、导入自己的文件、内网离线导入 |
 | [docs/admin.md](docs/admin.md) | 管理界面、管理 API、写入规则、变更记录与重建 |
 | [docs/auth.md](docs/auth.md) | 鉴权流程、角色、密钥配置、限流 |
 | [docs/mcp.md](docs/mcp.md) | MCP 接入（HTTP / stdio）、工具列表、agent 维护约定 |
@@ -107,9 +118,29 @@ claude mcp add --transport http cngeocoder http://127.0.0.1:8000/mcp --header "A
 ```bash
 pip install -e ".[dev]"
 make data          # 内置区划 + 示例 POI 建库 → var/geocoder.db
-make test          # 154 个测试
+make test          # 553 个测试
 make serve         # http://127.0.0.1:8000/docs
 ```
+
+### 导入数据
+
+内置数据只有行政区划和几十个示例地点。导入一个城市的公开数据约 1 分钟：
+
+```bash
+pip install pyarrow                                  # 只有下载公开数据需要；.[dev] 已包含
+cngeocoder import --region 深圳市                     # 边界、道路、小区、学校、地铁站、写字楼、商铺
+cngeocoder geocode "深圳南山科技园腾讯滨海大厦" --coordsys gcj02
+```
+
+导入自己的文件，先检查再写入：
+
+```bash
+cngeocoder import 门店.xlsx --dry-run                 # 列出识别到的列、坐标系和有问题的行
+cngeocoder import 门店.xlsx --coordsys gcj02
+cngeocoder datasets                                  # 已导入的数据集；datasets delete 名称 整体删除
+```
+
+正在运行的服务 2~3 秒内自动用上新数据。也可以在管理界面“数据导入”页、管理 API 或 MCP 里操作，见 [docs/import.md](docs/import.md)。
 
 不建库也能先试解析：
 
@@ -134,14 +165,14 @@ curl "http://127.0.0.1:8000/v1/geocode?address=北京朝阳望京SOHO T3 1201室
 
 国内网络拉不到 Docker Hub 时，换成 [Releases](https://github.com/GeoVerseLabs/geoverse-cn-coding/releases) 说明里的国内仓库地址，tag 相同；docker compose 用 `CNGEOCODER_IMAGE=<国内仓库地址> docker compose up -d`。
 
-镜像内预建了一份“全国区划 + 示例 POI”的数据文件。生产环境挂载自建的数据文件：
+镜像内预建了一份“全国区划 + 示例 POI”的数据文件。已有建好的数据文件时挂载进去：
 
 ```bash
 docker run -d -p 8000:8000 -v $PWD/var:/data -e GEOCODER_DB=/data/geocoder.db \
   -e WORKERS=4 -e TIANDITU_TK=<天地图 key> geoverse/cngeocoder:0.2.0
 ```
 
-容器内配置 API Key、开启在线编辑（数据文件要放在 UID 10001 可写的卷上）的示例见 [docs/dockerhub.md](docs/dockerhub.md#鉴权与在线编辑)。
+要在容器里导入、维护数据，把数据文件放到可写的数据卷上并设置 `GEOCODER_EDITABLE=1`，空的数据卷会自动放入内置数据，示例见 [docs/import.md](docs/import.md#5-docker)。0.2.0 及更早的镜像没有导入功能，请用之后的版本或从源码构建。
 
 从源码构建用 `docker compose up -d --build` 或 `make docker`。国内构建可替换基础镜像和 pip 源，基础镜像保留 Dockerfile 里的 digest：
 
@@ -170,6 +201,7 @@ docker build \
 | `GET /v1/meta` · `GET /health` | 数据版本、计数、缓存与兜底状态；健康检查 |
 | `GET /v1/auth/whoami` | 当前密钥的名称与角色 |
 | `/v1/admin/*` | 数据管理（admin 角色），见 [docs/admin.md](docs/admin.md) |
+| `/v1/admin/sources` · `/v1/admin/imports/*` · `/v1/admin/datasets` | 数据源目录、导入任务、数据集（admin 角色），见 [docs/import.md](docs/import.md#7-api-和-mcp) |
 | `GET /admin` | 数据管理界面 |
 | `POST /mcp` | MCP 服务，见 [docs/mcp.md](docs/mcp.md) |
 
@@ -226,7 +258,10 @@ docker build \
 | `GEOCODER_REVIEW_LOG` | 空 | 兜底结果写入的待审核 JSONL |
 | `GEOCODER_CACHE_SIZE` | 20000 | 进程内 LRU 缓存条数 |
 | `GEOCODER_FEEDBACK_LOG` | 空 | `/v1/feedback` 写入的 JSONL，进入待审核队列，或建库时 `--memory` 导入 |
-| `GEOCODER_EDITABLE` | 0 | 允许在线编辑（需要数据文件及所在目录可写），见 [docs/admin.md](docs/admin.md) |
+| `GEOCODER_EDITABLE` | 0 | 允许在线编辑和导入（需要数据文件及所在目录可写），见 [docs/admin.md](docs/admin.md) |
+| `GEOCODER_IMPORT_MAX_MB` | 200 | 上传文件的大小上限（MB） |
+| `GEOCODER_IMPORT_DIR` | 数据文件旁的 `imports` | 上传的文件和导入任务的状态放在哪里 |
+| `GEOCODER_SEED_DB` | 空（镜像里为内置数据） | 数据文件不存在时先放入这一份，只在允许编辑的服务和命令行导入时生效 |
 | `GEOCODER_API_KEYS` | 空 | API Key，`名称:角色:密钥`，逗号分隔；`cngeocoder keygen` 生成 |
 | `GEOCODER_API_KEYS_FILE` | 空 | 密钥文件（JSON，可按密钥配限流） |
 | `GEOCODER_ANONYMOUS_ROLE` | 无密钥 `write` / 有密钥 `none` | 未带密钥的请求的角色 |
@@ -239,15 +274,24 @@ docker build \
 数据来源与许可见 [docs/data-sources.md](docs/data-sources.md)，接入、更新与发布流程见 [docs/data.md](docs/data.md)。仓库内置：
 
 - `data/admin/`：
-  - 全国四级区划：统计用区划代码 2023 版 44,706 条，加上国家地名信息库 2025 年新增的区县；
-  - 历史旧名 1,015 条与人工别名；
-  - 区划中心点 38,428 个（源自 Overture/OSM，ODbL；覆盖地级 332/333、区县 2,851、乡镇 85%）；
-- `data/sample/`：30 个知名地点、5 条道路，坐标为公开资料中的近似值（GCJ-02），**仅用于演示和测试**；
-- `data/eval/gold_sample.csv`：评测集格式示例。
+  - 全国四级区划 44,711 条：统计用区划代码 2023 版，加上国家地名信息库 2025 年新增的区县；
+  - 历史旧名 995 条、人工别名和城市别称；
+  - 区划中心点 38,961 个（源自 Overture/OSM，ODbL；覆盖地级 332/333、区县 2,951/2,983、乡镇 86%）；
+- `data/sample/`：30 个知名地点、6 条道路，坐标为公开资料中的近似值（GCJ-02），**仅用于演示和测试**；
+- `data/eval/`：评测集格式示例、口语化评测集。
 
-`scripts/sources/` 下的脚本可重新生成上述补充数据，并能按范围从 Overture 抽取道路、POI 和区划边界（`make sources`）。
+内置数据用 `make sources` 重新生成。城市里的道路、地点、边界不内置，按需一键导入：
 
-门牌级效果取决于自有数据（订单地址 + 签收坐标、司机打点等），这一点与参考方案的判断一致：效果主要取决于数据，其次才是算法。
+| 数据 | 来源 | 许可 | 深圳市实测 |
+|---|---|---|---|
+| 区县、乡镇边界 | Overture Maps / OpenStreetMap | ODbL 1.0 | 84 个 |
+| 道路 | 同上 | ODbL 1.0 | 6,113 条 |
+| 小区、学校、医院、公园、车站等 | 同上 | ODbL 1.0 | 17,664 个 |
+| 有名称的楼宇 | 同上 | ODbL 1.0 | 4,357 个 |
+| 商业与服务地点 | Overture Maps places | CDLA-Permissive-2.0 / Apache-2.0 | 2,983 个 |
+| 乡镇、街道更新到民政部现行口径（可选，不分地区） | 中国行政区划数据集（持续更新版） | CC BY 4.0 | 全国新增 632、更名 692 |
+
+公开数据没有门牌。门牌级效果取决于自有数据（订单地址 + 签收坐标、司机打点等），这一点与参考方案的判断一致：效果主要取决于数据，其次才是算法。
 
 ## 性能
 
@@ -271,20 +315,21 @@ src/cngeocoder/   服务代码
 data/admin/       区划词典、历史旧名、别名、中心点（出处见 data/README.md）
 data/sample/      示例 POI / 道路
 data/eval/        评测集示例
-docs/             技术选型、数据源、数据接入、口语化处理、部署运维、数据管理、鉴权、MCP
+docs/             技术选型、数据源、数据导入、建库、口语化处理、部署运维、数据管理、鉴权、MCP
 .github/          CI、PR 与 Issue 模板、Dependabot
 scripts/bench.py  性能基准
-scripts/sources/  数据源抽取与生成脚本（areacodes、Overture）
+scripts/sources/  内置数据的生成脚本（历史旧名、中心点）
 tests/            单元与接口测试（合成数据）
 ```
 
 ## 已知限制与后续计划
 
-- 乡级区划停在统计局 2023 版（县级以上已更新到 2025），乡级还需整理省级民政部门的半年发布；
-- 未内置行政区边界和真实 POI/门牌：边界有合规要求，Overture 边界只建议内部使用；门牌需按 `docs/data.md` 导入自有数据；
+- 内置的乡级区划是统计局 2023 版（县级以上已更新到 2025）。更新到民政部现行口径要执行一次 `cngeocoder import --sources divisions`，乡级编码会随之改变，所以不默认替换；
+- 未内置行政区边界和真实地点：边界有合规要求，一键导入的边界只建议内部判定用；没有许可清晰的全国门牌数据，门牌要靠自有数据；
+- 一键导入不含港澳台；公开数据里大陆商铺的覆盖率低于商业地图；
 - 不做输入联想和拼音检索，需要时单独加 suggest 服务；
 - 规则解析对口语化、错别字地址召回有限，可按评测集难例接入 MGeo 做结构化与重排；
-- 在线编辑面向日常维护（单条增删改，提交锁库几毫秒）；大批量导入仍走建库（百万级约 1 分钟），重建前导出变更记录用 `--edits` 重放；数据超过数千万条时，按选型文档升级存储层；
+- 同一时间只能有一个导入任务，导入时先复制数据文件，需要约一倍的临时空间；数据超过数千万条时，按选型文档升级存储层；
 - 鉴权是进程内的 API Key + 限流，限流在各 worker 内独立计数；需要 OAuth、集中限流时放在网关之后。
 
 ## 参与开发
@@ -299,5 +344,6 @@ tests/            单元与接口测试（合成数据）
 - 区划代码：[modood/Administrative-divisions-of-China](https://github.com/modood/Administrative-divisions-of-China)（WTFPL），原始数据来自国家统计局统计用区划代码；
 - 县级以上区划更新与历史旧名：[yescallop/areacodes](https://github.com/yescallop/areacodes)（CC0），原始数据来自国家地名信息库、民政部；
 - 区划中心点：© OpenStreetMap contributors, Overture Maps Foundation（ODbL 1.0）；
+- 一键导入的数据不随仓库分发，许可见上文“数据”一节，对外提供服务时按 [docs/data-sources.md](docs/data-sources.md) 第 9 节署名；
 - 坐标转换算法为业界公开的 GCJ-02 / BD-09 近似算法；
 - 不包含、也不应导入抓取自商业图商的数据。

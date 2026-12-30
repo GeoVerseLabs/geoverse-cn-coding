@@ -67,14 +67,15 @@ Settings → Secrets and variables → Actions：
 
 ## 依赖与基础镜像升级
 
-- **Python 依赖**：`requirements.txt` 由 `make lock` 生成（需要 `pip install uv`），锁定 Python 3.12 / Linux 环境下的全部传递依赖并带哈希；amd64 与 arm64 解析结果相同。Dependabot 每周会对它提升级 PR，CI 会用它构建镜像并在两种架构上冒烟测试。
+- **Python 依赖**：`requirements.txt` 和 `requirements-sources.txt`（另含一键导入公开数据要用的 pyarrow）由 `make lock` 生成（需要 `pip install uv`），锁定 Python 3.12 / Linux 环境下的全部传递依赖并带哈希；amd64 与 arm64 解析结果相同。Dependabot 每周会对它提升级 PR，CI 会用它构建镜像并在两种架构上冒烟测试。
 - **基础镜像**：Dependabot 不会更新 Dockerfile 里 `ARG BASE_IMAGE` 的 digest，需要手动升级。建议每月一次，或基础镜像有安全更新时：
 
   ```bash
   docker buildx imagetools inspect python:3.12-slim-trixie | grep -m1 Digest
   ```
 
-  把新 digest 填进 Dockerfile 的 `ARG BASE_IMAGE`，走 PR 让 CI 验证，再发一个补丁版本。升级 Python 小版本（如 3.13）时，同时改 `Makefile` 里 `make lock` 的 `--python-version` 并重新生成 `requirements.txt`。
+  把新 digest 填进 Dockerfile 的 `ARG BASE_IMAGE`，走 PR 让 CI 验证，再发一个补丁版本。升级 Python 小版本（如 3.13）时，同时改 `Makefile` 里 `make lock` 的 `--python-version`（两处）并重新生成两份锁定文件。
+- **pyarrow**：镜像里删掉了它用不到的组件（见 Dockerfile），升级大版本后先在本地构建镜像，用 `cngeocoder import --region 盐田区` 实际下载一次；冒烟测试不访问外网，只检查组件能加载。
 
 ## 撤回有问题的版本
 

@@ -5,7 +5,7 @@ ROADS ?= data/sample/roads.geojson
 VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' src/cngeocoder/__init__.py)
 IMAGE ?= geoverse/cngeocoder
 
-.PHONY: install test lint data sources serve eval bench lock release-check docker docker-smoke
+.PHONY: install test lint data import sources serve eval bench lock release-check docker docker-smoke
 
 install:
 	$(PY) -m pip install -e ".[dev]"
@@ -17,10 +17,15 @@ lint:
 	$(PY) -m ruff check src tests scripts
 
 # 用内置区划（含中心点、历史别名）+ 示例 POI 建库；接入自有数据时覆盖 PLACES/ROADS，另可加 BOUNDARIES、
-# 在线编辑的变更记录 EDITS（cngeocoder edits export 导出）
+# 在线编辑的变更记录 EDITS（cngeocoder edits export 导出）。KEEP=1 带上现有数据文件里导入的数据和在线编辑
 data:
 	cngeocoder build --places $(PLACES) --roads $(ROADS) \
-		$(if $(BOUNDARIES),--boundaries $(BOUNDARIES),) $(if $(EDITS),--edits $(EDITS),) --out $(DB)
+		$(if $(BOUNDARIES),--boundaries $(BOUNDARIES),) $(if $(EDITS),--edits $(EDITS),) --out $(DB) $(if $(KEEP),--keep,)
+
+# 一键导入一个或几个城市的公开数据（需要网络与 pyarrow）：make import REGION=深圳市
+import:
+	@test -n "$(REGION)" || { echo "用法：make import REGION=深圳市"; exit 2; }
+	cngeocoder --db $(DB) import --region $(REGION)
 
 # 重新生成内置补充数据（需要网络与 pip install -e ".[sources]"）
 sources:

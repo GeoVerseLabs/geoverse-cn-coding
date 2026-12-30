@@ -10,19 +10,20 @@
 
 可以维护的内容：
 
+- **成批数据**：一键导入公开地图数据，导入自己的 Excel、CSV、GeoJSON 文件，更新、删除整个数据集，见 [import.md](import.md)；
 - **要素**：POI、门牌点、道路的新增、修改、删除；
 - **确认结果**：“这种写法就是这个坐标”（签收点、人工核验），同样的写法再来时直接命中；
 - **待审核队列**：兜底服务返回的结果（`GEOCODER_REVIEW_LOG`）和业务反馈（`GEOCODER_FEEDBACK_LOG`），审核通过即写入确认结果；
 - **变更记录**：每一次修改的操作人、时间、修改前后内容，可导出。
 
-行政区划（区划代码、别名、边界）不在线编辑，仍按 [data.md](data.md) 走建库流程。
+行政区划不能逐条编辑：边界和乡级名录通过导入更新，别名按 [data.md](data.md) 走建库流程。
 
 ## 1. 开启
 
 ```bash
 cngeocoder keygen --name ops --role admin          # 生成管理员密钥，记下 key 和配置条目
 export GEOCODER_API_KEYS="ops:admin:sha256:<上一步输出的哈希>"
-export GEOCODER_EDITABLE=1                         # 允许在线编辑；不开时管理界面只读
+export GEOCODER_EDITABLE=1                         # 允许在线编辑和导入；不开时管理界面只读
 export GEOCODER_REVIEW_LOG=var/review.jsonl        # 可选：兜底结果进入待审核队列
 export GEOCODER_FEEDBACK_LOG=var/feedback.jsonl    # 可选：业务反馈进入待审核队列
 cngeocoder serve --port 8000
@@ -31,7 +32,7 @@ cngeocoder serve --port 8000
 
 - 管理功能只对 admin 角色开放；**没有配置任何 API Key 时管理功能不可用**（匿名调用方永远不是 admin）。鉴权配置见 [auth.md](auth.md)。
 - admin 密钥可以限定数据范围（如只管北京），见 [auth.md](auth.md) 第 2.1 节；区域管理员登录后界面只显示范围内的数据，看不到密钥配置，也不能导出全量变更记录。
-- `GEOCODER_EDITABLE=1` 需要数据文件和它所在的目录都可写（SQLite 写入时要在同目录建日志文件），否则启动报错。
+- `GEOCODER_EDITABLE=1` 需要数据文件和它所在的目录都可写（SQLite 写入时要在同目录建日志文件，导入会整体替换数据文件），否则启动报错。
 - 不开在线编辑时，管理界面和读接口照常可用（浏览、搜索、查看变更记录），写操作返回 409。
 
 ## 2. 管理界面
@@ -40,6 +41,7 @@ cngeocoder serve --port 8000
 |---|---|
 | 概览 | 各类要素数量、数据版本、缓存与兜底状态、API Key 列表与调用计数、MCP 接入示例 |
 | 要素 | 按名称 / 地址 / 路名 / 别名 / uid、类型、区划编码前缀、来源查询；新增、编辑、删除。区划编码可按名称搜索选择，留空自动推断 |
+| 数据导入 | 一键导入公开数据；上传文件，核对识别结果后导入；查看进度、取消；已有数据集的来源、许可、更新和删除 |
 | 确认结果 | 新增“地址写法 → 坐标”，查询、删除 |
 | 待审核 | 兜底结果与业务反馈：通过、修正坐标后通过、驳回 |
 | 变更记录 | 全部在线修改，查看前后内容，导出 JSONL |
@@ -64,21 +66,32 @@ cngeocoder serve --port 8000
 - 同一地址的原文归一化写法和标准写法都会写入，口语化的同义写法也能命中。
 - `count` 为确认次数，越多置信度越高；`spread` 为多次确认的离散程度（米），超过 300 米的不采用。
 
+**导入的数据**
+
+- 导入的要素同样可以在线修改、删除。改过、删过的以人工修改为准，之后再次导入同一数据集不会覆盖，也不会让删掉的重新出现。
+
 **生效时间**
 
-- 本进程立即生效（清空缓存）。
+- 单条修改在本进程立即生效（清空缓存）；成批导入完成后 2~3 秒内生效。
 - 多 worker / 多进程部署时，其他进程每秒检查一次数据版本（`meta.edit_version`），发现变化后清空本地缓存，最多延迟约 1 秒。
 - 写入用 SQLite 回滚日志，每次提交只锁几毫秒；读请求遇到锁会等待（最多 5 秒），不会报错。
 - 所有共享同一个数据文件的进程必须使用相同的 `GEOCODER_EDITABLE` 设置：只读进程以 immutable 方式打开，看不到别的进程写入的内容。
 
 ## 4. 变更记录与重建
 
-在线修改直接写在数据文件里。重新建库会生成全新的文件，所以**重建前要导出变更记录，建库时重放**：
+在线修改和导入的数据直接写在数据文件里，重新建库会生成全新的文件。**建库时加 `--keep` 把它们带过来**：
+
+```bash
+cngeocoder build --places ... --roads ... --keep /data/geocoder.db --out var/geocoder.next.db
+```
+
+带过来的包括导入的数据集、在线编辑、确认结果、更新过的区划，以及变更记录。没有加 `--keep` 时，旧文件会备份成 `<输出文件>.bak`。
+
+需要把变更记录单独存档，或者在另一台机器上重建时，可以导出后重放（只含在线编辑，不含成批导入的数据）：
 
 ```bash
 cngeocoder --db /data/geocoder.db edits export --out var/edits.jsonl   # 或在管理界面“变更记录”页导出
-cngeocoder build --places ... --roads ... --memory var/feedback.jsonl \
-    --edits var/edits.jsonl --out var/geocoder.next.db
+cngeocoder build --places ... --roads ... --edits var/edits.jsonl --out var/geocoder.next.db
 ```
 
 - 重放在导入全部要素和确认结果之后执行，按发生顺序逐条应用；
@@ -86,7 +99,7 @@ cngeocoder build --places ... --roads ... --memory var/feedback.jsonl \
 - 变更记录随数据带到新文件，下次导出仍是完整历史；
 - 目标已不存在的操作（例如源数据里已删掉的要素）跳过并打印告警。
 
-修改、删除要素时，全文索引里旧的条目会留到下次重建（SQLite FTS5 的 contentless 表不支持按 id 删除），检索时与要素表关联会自动过滤，不影响结果；要素 id 只增不复用，失效条目不会挂到新要素上。在线编辑量很大（例如超过总量的 10%）时建议导出变更后重建一次。
+修改、删除要素时，全文索引里旧的条目会留到下次重建（SQLite FTS5 的 contentless 表不支持按 id 删除），检索时与要素表关联会自动过滤，不影响结果；要素 id 只增不复用，失效条目不会挂到新要素上。失效条目较多时，下一次导入会顺便重建全文索引，不需要专门处理。
 
 ## 5. 接口
 
@@ -103,6 +116,7 @@ cngeocoder build --places ... --roads ... --memory var/feedback.jsonl \
 | `GET /v1/admin/memory?q=` · `POST /v1/admin/memory` · `DELETE /v1/admin/memory?key=` | 确认结果，新增为 `{"address","location","coordsys","count","spread"}` |
 | `GET /v1/admin/review?source=&status=` · `POST /v1/admin/review/{id}` | 待审核队列，处理为 `{"action":"approve"|"dismiss","location"}` |
 | `GET /v1/admin/changes` · `GET /v1/admin/changes/export` | 变更记录、导出 JSONL |
+| `/v1/admin/sources`、`/v1/admin/imports/*`、`/v1/admin/datasets` | 数据源目录、导入、数据集管理，见 [import.md](import.md) 第 7 节 |
 | `GET /v1/admin/regions?q=` | 按名称或编码查行政区 |
 | `GET /v1/admin/auth` | 密钥配置概况与调用计数（不含密钥） |
 

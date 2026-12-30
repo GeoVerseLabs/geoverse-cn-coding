@@ -70,6 +70,18 @@ stdio 方式下 admin 角色会以可写方式打开数据文件（`--no-editabl
 | `list_review` · `resolve_review` | 待审核队列 |
 | `list_changes` | 变更记录 |
 
+**成批导入（admin，且服务开启在线编辑）**
+
+| 工具 | 说明 |
+|---|---|
+| `list_data_sources` | 可以一键导入哪些公开数据、许可、注意事项，当前服务能不能导入 |
+| `import_data_source` | 下载并导入指定地区的公开数据，如 `{"regions": ["深圳市"]}` |
+| `import_places` | 直接传一批地点（最多 2,000 行），写成一个数据集；同名数据集默认按编号更新 |
+| `get_import_status` | 导入任务的进度和结果 |
+| `list_datasets` · `delete_dataset` | 查看、整体删除数据集 |
+
+导入在后台执行，工具返回任务编号，用 `get_import_status` 查进度。一个城市约 1 分钟，完成后 2~3 秒内生效。规则与管理界面相同，见 [import.md](import.md)。
+
 工具列表按调用方角色过滤：read 密钥看不到维护工具；带数据范围的密钥只能读写范围内的数据（`get_service_info` 的 `caller.regions` 可查）；不允许兜底的密钥，`geocode` 的 `fallback` 参数不生效。工具带 `readOnlyHint` / `destructiveHint` 标注，客户端可据此决定是否需要人工确认。所有坐标参数都有 `coordsys`。
 
 工具出错（参数不合法、要素不存在、只读模式等）时返回 `isError: true` 和中文说明，agent 可以据此修正后重试。新增 / 修改要素时，区划编码与坐标矛盾会在结果的 `warnings` 里提示。
@@ -81,7 +93,8 @@ stdio 方式下 admin 角色会以可写方式打开数据文件（`--no-editabl
 1. 新增前先 `search_places` 查重；
 2. 用 `search_regions` 找区划编码，不要猜；
 3. “某种写法应该落到某个坐标”用 `add_memory`，不要为此新建要素；
-4. 修改后用 `geocode` 验证；
-5. 每次修改都记入变更记录（操作人为密钥名称），可在管理界面审阅、导出。
+4. 某个城市查不到东西时，先用 `import_data_source` 导入公开数据；手里有一批地点时用 `import_places`，不要逐条 `add_place`；
+5. 修改后用 `geocode` 验证；
+6. 每次修改都记入变更记录（操作人为密钥名称），可在管理界面审阅、导出。
 
 建议给 agent 单独发一个 admin 密钥（如 `--name agent-maint`），便于在变更记录里区分人工和 agent 的修改。

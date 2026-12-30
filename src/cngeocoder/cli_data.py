@@ -341,7 +341,8 @@ def cmd_datasets(args) -> int:
     for d in items:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(d["imported_at"])) if d.get("imported_at") else ""
         origin = {"source": "一键导入", "file": "文件导入", "build": "建库", "manual": "在线编辑"}.get(d["origin"], d["origin"])
-        print(f"{d['name']}\n    {d.get('title') or d['name']}  {KIND_NAMES.get(d['kind'], d['kind'])} {d['rows']:,} 条  {origin} {when}"
+        print(f"{d['name']}\n    {d.get('title') or d['name']}  {KIND_NAMES.get(d['kind'], d['kind'])} {d['rows']:,} 条  "
+              + f"{origin} {when}".rstrip()
               + (f"\n    {d['license']}  {d['attribution']}" if d.get("license") else ""))
     if not items:
         print("还没有数据。cngeocoder import --region 地区 可以一键导入公开数据")
