@@ -23,7 +23,7 @@ ADMIN_DIR = os.path.join(ROOT, "data", "admin")
 ROAD_LNG, ROAD_LAT0, STEP = 116.30, 39.95, 0.0001
 
 
-def _square(lng, lat, half):
+def square(lng, lat, half):
     return {"type": "Polygon", "coordinates": [[[lng - half, lat - half], [lng + half, lat - half],
                                                  [lng + half, lat + half], [lng - half, lat + half],
                                                  [lng - half, lat - half]]]}
@@ -86,8 +86,8 @@ def fixture_dir(tmp_path_factory):
 
     # 合成边界：海淀区 = 以测试路为中心的方块；其中北半部再切一个乡镇（海淀街道 110108001 之类）
     bounds = {"type": "FeatureCollection", "features": [
-        {"type": "Feature", "properties": {"adcode": "110108"}, "geometry": _square(ROAD_LNG, ROAD_LAT0 + 0.005, 0.05)},
-        {"type": "Feature", "properties": {"adcode": "110105"}, "geometry": _square(116.47, 39.92, 0.05)},
+        {"type": "Feature", "properties": {"adcode": "110108"}, "geometry": square(ROAD_LNG, ROAD_LAT0 + 0.005, 0.05)},
+        {"type": "Feature", "properties": {"adcode": "110105"}, "geometry": square(116.47, 39.92, 0.05)},
     ]}
     (d / "bounds.geojson").write_text(json.dumps(bounds), encoding="utf-8")
 
@@ -113,6 +113,28 @@ def _build(fixture_dir, out, boundaries: bool) -> str:
         boundaries=(str(fixture_dir / "bounds.geojson"),) if boundaries else (),
     ))
     return str(out)
+
+
+def small_db(folder, places=(), roads=(), bounds=(), name="g.db") -> str:
+    """用给定的几条数据建一个小库：places 是字典，roads / bounds 是 (属性, 几何)。"""
+    os.makedirs(folder, exist_ok=True)
+    paths = {}
+    if places:
+        paths["places"] = (os.path.join(folder, "places.csv"),)
+        with open(paths["places"][0], "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=sorted({k for r in places for k in r}))
+            w.writeheader()
+            w.writerows(places)
+    for kind, feats in (("roads", roads), ("boundaries", bounds)):
+        if feats:
+            paths[kind] = (os.path.join(folder, kind + ".geojson"),)
+            fc = {"type": "FeatureCollection",
+                  "features": [{"type": "Feature", "properties": p, "geometry": g} for p, g in feats]}
+            with open(paths[kind][0], "w", encoding="utf-8") as f:
+                json.dump(fc, f, ensure_ascii=False)
+    out = os.path.join(folder, name)
+    build(BuildInputs(admin_dir=ADMIN_DIR, out=out, **paths))
+    return out
 
 
 @pytest.fixture(scope="session")

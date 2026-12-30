@@ -8,6 +8,7 @@
 - POI 名称比对时生成查询变体（去掉“南广场”“A口”等子位置）和名称变体（去掉用户已写出的城市前缀、
   数据别名、建库生成的简称），按序省略的写法（腾讯大厦 → 腾讯滨海大厦）也能匹配；
 - “X 对面的 Y”先定位 X，再在 X 周边 2 km 找 Y；“往东 500 米”按方位距离位移；
+- 名称只对上一部分（深圳湾一号 / 深圳湾）时结果照给，但限制在“需确认”，开头就不同的视为另一个地方；
 - 同名 POI 分布在多地且没有区县或位置上下文时，降低置信度并返回备选；
 - 每个结果带 signals，说明置信度从哪里来（纠错、繁体、去掉的口语、相似度、备选数）。
 """
@@ -19,6 +20,7 @@ import logging
 import math
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import shapely
@@ -35,11 +37,12 @@ from .admin import (
     short_names,
 )
 from .cache import LRUCache
-from .colloquial import GENERIC_BIGRAMS, is_generic
+from .colloquial import is_generic
 from .geo import destination, haversine
+from .normalize import normalize_numbers
 from .parser import AddressParser, ParsedAddress, join_parts
 from .store import Place, Store
-from .tokenizer import match_expr, name_similarity, ngrams
+from .tokenizer import DIFFERENT, SAME, match_expr, name_agreement, name_similarity
 
 log = logging.getLogger(__name__)
 
@@ -53,21 +56,30 @@ _NO_CORE = re.compile(r"(号院|号|弄)$")
 # POI 的子位置：车站广场、出入口、方位门/区（“火车站南广场出口”→“火车站”）；单独的“广场”不去掉（万达广场）
 _SUBLOC_RE = re.compile(r"(?:[东西南北](?:广场|门|区|侧|口|楼)|出口|入口|进站口|出站口|停车场|地下车库|候车室|售票处"
                         r"|[A-Z]\d*口|\d+号口|[A-Z]\d*出口)$")
+# 具名的门（故宫东华门、颐和园北宫门）：可能不在同一侧，折扣大一些；排除“厦门”这类地名
+_GATE_NAME_RE = re.compile(r"(?!厦门|澳门|江门|荆门|海门|天门)[\u4e00-\u9fff]{1,2}门$")
+_TOWN_SUFFIX = re.compile(r"(?:街道办事处|地区办事处|街道|地区|镇|乡)$")
+_CN_NUM = re.compile(r"[一二三四五六七八九十]")
+_CONTEXT_RADIUS = 2000  # 名称前多写的片区名（车公庙天安数码城），附近这么远以内确有同名地点才算印证（米）
 # 方位关系对置信度的影响与大致范围（米）
 _RELATION_EFFECT = {"near": (0.92, 300), "opposite": (0.92, 100), "at": (1.0, 0)}
 
 
-def query_variants(text: str) -> list[tuple[str, float]]:
-    """查询的 POI 文本及去掉子位置后的变体，附带折扣。"""
-    out = [(text, 1.0)]
-    s = text
-    for _ in range(2):
-        m = _SUBLOC_RE.search(s)
-        if not m or m.start() < 2:
-            break
-        s = s[: m.start()]
-        out.append((s, 0.97))
-    return out
+def query_variants(*texts: str) -> list[tuple[str, float]]:
+    """各种查询写法及去掉子位置后的变体，附带折扣。"""
+    out: dict[str, float] = {}
+    for text in texts:
+        out[text] = 1.0
+        s = text
+        for _ in range(2):
+            m, factor = _SUBLOC_RE.search(s), 0.97
+            if m is None and s is text:
+                m, factor = _GATE_NAME_RE.search(s), 0.8
+            if m is None or m.start() < 2:
+                break
+            s = s[: m.start()]
+            out[s] = max(out.get(s, 0.0), factor)
+    return list(out.items())
 
 
 def _no_core(no: str | None) -> str | None:
@@ -84,6 +96,7 @@ class Candidate:
     place: Place | None = None
     source: str = "local"
     detail: dict = field(default_factory=dict)
+    partial: str | None = None  # 名称只对上一部分：查询在匹配到的名称之前多写的内容（可能是空串）
 
 
 class Geocoder:
@@ -96,6 +109,7 @@ class Geocoder:
         self.review_log = review_log
         self._review_lock = threading.Lock()
         self.common = store.common_tokens()
+        self._forms: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
 
     # ------------------------------------------------------------------ 入口
     def geocode(self, address: str, city: str | None = None, focus: tuple[float, float] | None = None,
@@ -210,20 +224,25 @@ class Geocoder:
 
     def _poi(self, p: ParsedAddress, text: str, region: str | None, focus, precision: str = "poi",
              base: float = 0.85) -> list[Candidate]:
-        expr = match_expr(text, drop=self.common)
+        texts = [text]
+        if p.whole_name and p.whole_name != text:
+            texts.append(p.whole_name)
+        expr = match_expr("|".join(reversed(texts)), drop=self.common)
         if not expr:
             return []
-        hits = self.store.search(expr, region=region, limit=40)
-        out = []
-        qvars = query_variants(text)
         if p.chain is not None and p.chain.matched and p.chain.end + len(text) <= len(p.normalized) + 2:
-            # 行政区简称可能是 POI 名称的一部分（“上海中心大厦”被切成 上海 + 中心大厦），把它接回去再比一次
-            qvars.append((p.chain.matched[-1].form + text, 1.0))
-        prefixes = self._chain_prefixes(p)
-        for r, _bm25 in hits:
+            # 行政区简称可能是 POI 名称的一部分（“上海中心大厦”被切成 上海 + 中心大厦，“深圳市民中心”被切成
+            # 深圳市 + 民中心），把它接回去再比一次
+            form = p.chain.matched[-1].form
+            texts.append(form + texts[-1])
+            if form[-1] in "市区县":
+                texts.append(form[-1] + texts[-2])
+        names = self._name_matcher(texts, p)
+        out = []
+        for r, _bm25 in self.store.search(expr, region=region, limit=40):
             if r.kind == "road" or not r.name:
                 continue
-            sim, how = self._best_similarity(qvars, r, prefixes, self.common)
+            sim, how, partial = names(r)
             if sim < 0.5:
                 continue
             score = base * sim
@@ -236,51 +255,69 @@ class Geocoder:
                 d = haversine(focus[0], focus[1], r.lng, r.lat)
                 score += 0.08 * math.exp(-d / 20000)
             out.append(Candidate(r.lng, r.lat, precision, score, p, r,
-                                 detail={"similarity": round(sim, 3), "matched_by": how}))
+                                 detail={"similarity": round(sim, 3), "matched_by": how}, partial=partial))
         return out
 
-    @staticmethod
-    def _best_similarity(qvars: list[tuple[str, float]], r: Place, prefixes: tuple[str, ...],
-                         common: frozenset[str] = frozenset()) -> tuple[float, str]:
-        """在查询变体 × 名称变体（名称、数据别名、去城市前缀、生成简称）里取最高相似度。
+    def _region_forms(self, code: str | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """要素所在行政区的名称及简称，长的在前：(省市区县, 连同乡镇)。"""
+        if not code:
+            return (), ()
+        out = self._forms.get(code)
+        if out is None:
+            upper, town = set(), set()
+            for level, a in self.admin.lineage(code).items():
+                if level == LEVEL_TOWN:
+                    town = {a.name, _TOWN_SUFFIX.sub("", a.name)}
+                else:
+                    upper.update((a.name, *short_names(a.name, level)))
+            sets = ({f for f in forms if len(f) >= 2} for forms in (upper, upper | town))
+            out = self._forms[code] = tuple(tuple(sorted(x, key=len, reverse=True)) for x in sets)
+        return out
 
-        两道保护避免口语化放宽带来的误配：去掉前缀后只剩类别词的名称变体不用；
-        查询里有辨识度的词（“虹桥”火车站）在候选所有名称里都没出现时，相似度打 6 折。
+    def _name_matcher(self, texts: list[str], p: ParsedAddress) -> Callable[[Place], tuple[float, str, str | None]]:
+        """返回比对函数：要素 → (相似度, 命中方式, 名称只对上一部分时查询在它前面多写的内容)。
+
+        在“查询写法 × 名称写法”里取相似度最高的一对。查询写法：去掉子位置、去掉候选所在行政区（粤海科技大厦 → 科技大厦）；
+        名称写法：名称、数据别名、生成的简称、改写中文数字（二期 → 2期）、去掉开头的行政区或用户已写出的路名。
+        去掉后只剩类别词的不用。最后一项为 None 表示名称可信；开头就对不上的相似度打 6 折。
         """
-        names: list[tuple[str, float, str]] = []
-        for i, n in enumerate(r.names):
-            names.append((n, 1.0, "name" if i == 0 else "alias"))
-            for pre in prefixes:
-                rest = n[len(pre):]
-                if n.startswith(pre) and len(rest) >= 3 and not is_generic(rest):
-                    names.append((rest, 0.97, "name_without_city"))
-        names.extend((a, 0.9, "abbreviation") for a in r.abbrs)
-        best, how, best_q = 0.0, "name", qvars[0][0]
-        for q, qf in qvars:
-            for n, nf, kind in names:
-                s = name_similarity(q, n) * qf * nf
-                if s > best:
-                    best, how, best_q = s, kind if qf == 1.0 else kind + "+sublocation", q
-        # 行政区名（“上海”虹桥火车站）不算辨识词
-        admin_grams = {g for pre in prefixes for g in ngrams(pre)}
-        distinctive = [g for g in ngrams(best_q) if g not in GENERIC_BIGRAMS and g not in common
-                       and g not in admin_grams]
-        if distinctive and best < 0.99:
-            pool = "|".join(n for n, _, _ in names).lower()
-            if not any(g in pool for g in distinctive):
-                best *= 0.6
-        return best, how
+        qvars = query_variants(*texts)
+        given = tuple(x for x in (p.road, p.community, p.town_name) if x)
+        by_region: dict[str | None, list[tuple[str, float]]] = {}
 
-    def _chain_prefixes(self, p: ParsedAddress) -> tuple[str, ...]:
-        """用户已写出（或推断出）的省、市、区县名及简称：比对 POI 名称时可去掉这些前缀。"""
-        if p.chain is None:
-            return ()
-        out: list[str] = []
-        for level, a in p.chain.levels.items():
-            if level <= LEVEL_DISTRICT:
-                out.append(a.name)
-                out.extend(short_names(a.name, level))
-        return tuple(sorted(set(out), key=len, reverse=True))
+        def queries(code: str | None, regions: tuple[str, ...]) -> list[tuple[str, float]]:
+            if code not in by_region:
+                local = [(q[len(f):], qf * 0.97) for q, qf in qvars for f in regions
+                         if q.startswith(f) and len(q) - len(f) >= 3 and not is_generic(q[len(f):])]
+                by_region[code] = qvars + [(q, qf) for q, qf in dict(local).items() if q not in texts]
+            return by_region[code]
+
+        def match(r: Place) -> tuple[float, str, str | None]:
+            upper, regions = self._region_forms(r.adcode)
+            names: list[tuple[str, float, str]] = []
+            for i, n in enumerate(r.names):
+                kind = "name" if i == 0 else "alias"
+                names.append((n, 1.0, kind))
+                if _CN_NUM.search(n):
+                    names.append((normalize_numbers(n), 1.0, kind))
+                for pre in upper + given:
+                    if n.startswith(pre) and len(n) - len(pre) >= 3 and not is_generic(n[len(pre):]):
+                        names.append((n[len(pre):], 0.97, "name_without_city"))
+            names.extend((a, 0.9, "abbreviation") for a in r.abbrs)
+            best, how, q, n = 0.0, "name", "", ""
+            for text, qf in queries(r.adcode, regions):
+                for name, nf, kind in names:
+                    s = name_similarity(text, name) * qf * nf
+                    if s > best:
+                        best, how, q, n = s, kind if text in texts else kind + "+sublocation", text, name
+            if best < 0.5 or q.upper() == n.upper():
+                return best, how, None
+            same = name_agreement(q, n, regions)
+            if same == DIFFERENT:
+                best *= 0.6
+            return best, how, None if same == SAME else q[: max(q.upper().find(n.upper()), 0)]
+
+        return match
 
     def _intersection(self, p: ParsedAddress, region: str | None) -> list[Candidate]:
         """“A 路与 B 路交叉口”：两条道路几何求交；没有相交但相距 150 m 内时取最近点中点。"""
@@ -316,13 +353,14 @@ class Geocoder:
         if not expr:
             return []
         out = []
+        names = self._name_matcher([p.near_target], p)
         for r, _ in self.store.search(expr, region=p.region_code, limit=60):
             if r.kind == "road" or not r.name or (anchor.place is not None and r.id == anchor.place.id):
                 continue
             d = haversine(anchor.lng, anchor.lat, r.lng, r.lat)
             if d > 2000:
                 continue
-            sim, how = self._best_similarity(query_variants(p.near_target), r, self._chain_prefixes(p), self.common)
+            sim, how, _ = names(r)
             if sim < 0.5:
                 continue
             score = 0.85 * sim + 0.1 * math.exp(-d / 500)
@@ -424,6 +462,15 @@ class Geocoder:
             out.append(c)
         return out
 
+    def _context_nearby(self, c: Candidate) -> bool:
+        """名称前多写的内容（“车公庙”天安数码城）是不是候选附近的地名：是的话说明没有找错地方。"""
+        if len(c.partial or "") < 2:
+            return False
+        expr = match_expr(c.partial, drop=self.common)
+        hits = self.store.search(expr, region=c.parsed.region_code, limit=40) if expr else []
+        return any(r.name and r.name.startswith(c.partial) and haversine(r.lng, r.lat, c.lng, c.lat) <= _CONTEXT_RADIUS
+                   for r, _ in hits)
+
     # ------------------------------------------------------------------ 结果
     def _result(self, c: Candidate, requested: str, admin_ambiguous: bool,
                 competitors: list[Candidate] | None = None) -> dict:
@@ -475,6 +522,9 @@ class Geocoder:
         elif c.detail.get("anchor"):
             relation = {"type": p.relation["type"] if p.relation else "near", "anchor": c.detail["anchor"],
                         "distance_to_anchor_m": c.detail.get("distance_to_anchor_m")}
+        if c.partial is not None and not self._context_nearby(c):
+            conf = min(conf, 0.55)  # 名称只对上一部分，可能是另一个地方
+            signals["partial_match"] = True
         if p.near_target and not c.detail.get("anchor") and c.source == "local":
             conf = min(conf, 0.55)  # 只找到了参照物，没找到要找的地方
             signals["target_not_found"] = p.near_target

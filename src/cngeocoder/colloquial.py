@@ -94,7 +94,9 @@ def clean_colloquial(text: str) -> tuple[str, list[str]]:
 
 # ----------------------------------------------------------------- 简称生成
 _GENERIC = ("中心", "大厦", "广场", "大学", "医院", "公园", "学院", "中学", "小学", "大楼", "商场", "花园", "小区",
-            "火车站", "汽车站", "机场", "体育场", "体育馆", "博物馆", "图书馆", "酒店", "宾馆", "市场", "银行")
+            "火车站", "汽车站", "机场", "体育场", "体育馆", "博物馆", "图书馆", "酒店", "宾馆", "市场", "银行",
+            "地铁站", "公交站", "客运站", "停车场", "幼儿园", "派出所", "工业区", "工业园", "科技园", "产业园",
+            "购物中心", "服务中心", "步行街", "社区", "路口")
 _UNIVERSITY_PREFIX = ("中国",)
 
 
@@ -109,9 +111,6 @@ def is_generic(name: str) -> bool:
         else:
             break
     return len(core) <= 1
-
-
-GENERIC_BIGRAMS = frozenset(g[i:i + 2] for g in _GENERIC for i in range(len(g) - 1))
 
 
 def abbreviations(name: str, admin_prefixes: tuple[str, ...] = ()) -> list[str]:

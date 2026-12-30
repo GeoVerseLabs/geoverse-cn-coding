@@ -121,6 +121,18 @@ class ParsedAddress:
         return int(m.group()) if m else None
 
     @property
+    def whole_name(self) -> str | None:
+        """行政区之后的整段原文，可能整体就是一个名称。
+
+        名称里带路名、社区（青兰二路南公交站、流塘社区工作站）时会被拆开，带中文数字（爱地花园二期）时会被改写，
+        检索和比对时要连同原文一起看。有门牌、楼栋、方位描述的不是名称，返回 None。
+        """
+        if self.road_no or self.cross_road or self.relation or self.room_part():
+            return None
+        rest = self.normalized[self.chain.end:] if self.chain and self.chain.matched else self.normalized
+        return rest if rest != self.poi and len(rest) <= 30 else None
+
+    @property
     def finest_level(self) -> str:
         if self.room or self.unit or self.building or self.floor:
             return "building"
