@@ -49,7 +49,7 @@ def add_commands(sub) -> None:
     i.add_argument("--kind", choices=["places", "roads", "boundaries", "memory"],
                    help="数据类型：地点、道路、行政区边界、确认结果；默认自动识别")
     i.add_argument("--coordsys", choices=list(COORDSYS_NAMES), help="坐标系，默认自动判断，判断不了时会报错")
-    i.add_argument("--map", nargs="+", action="extend", metavar="字段=列名", help="指定字段对应的列，如 名称=店名 经度=X；默认自动识别")
+    i.add_argument("--map", nargs="+", action="extend", metavar="字段=列名", help="指定字段对应的列，如 名称=店名 经度=X；没写到的自动识别")
     i.add_argument("--mode", choices=list(MODES), default="replace", help="replace 整体替换（默认），merge 按编号增量更新")
     i.add_argument("--sheet", help="Excel 工作表，默认第一个")
     i.add_argument("--header-row", type=int, help="表头所在行（从 1 开始），默认自动判断")
@@ -65,7 +65,7 @@ def add_commands(sub) -> None:
     rm.add_argument("name")
     rm.set_defaults(func=cmd_delete)
 
-    j = sub.add_parser("import-job", help=argparse.SUPPRESS)  # 服务进程启动的后台任务
+    j = sub.add_parser("import-job")  # 服务进程启动的后台任务；没有 help，不出现在命令列表里
     j.add_argument("path")
     j.set_defaults(func=cmd_job)
 
@@ -213,7 +213,7 @@ def cmd_import(args) -> int:
     from .sources.pack import is_pack
 
     path = _db_path(args)
-    if bool(args.file) == bool(args.region or args.sources):
+    if args.file and args.region or not (args.file or args.region or args.sources):
         raise EditError("请给出要导入的文件，或者用 --region 指定地区一键导入公开数据（二选一）")
     progress = Progress()
     try:
@@ -241,24 +241,21 @@ def _import_file(args, path: str, progress: Progress) -> int:
     spec = FileSpec(path=args.file, filename=os.path.basename(args.file), name=args.name, kind=args.kind,
                     mapping=_mapping(args.map), coordsys=args.coordsys, mode=args.mode, sheet=args.sheet,
                     header_row=args.header_row)
-    if args.dry_run or args.map:
+    if args.dry_run:
         checked = _inspect(path, spec)
-        if args.map:  # 只指定了部分字段时，其余的仍然自动识别
-            spec.mapping = checked["mapping"]
-        if args.dry_run:
-            progress.close()
-            if args.json:
-                _print_json(checked)
-            else:
-                _print_inspect(checked)
-            return 0 if checked["coordsys"]["value"] and all(i["level"] != "error" for i in checked["issues"]) else 1
+        progress.close()
+        if args.json:
+            _print_json(checked)
+        else:
+            _print_inspect(checked)
+        return 0 if checked["coordsys"]["value"] and all(i["level"] != "error" for i in checked["issues"]) else 1
     result = import_file(path, spec, _actor(), progress)
     progress.close()
     return _print_result(result, args.json)
 
 
 def _mapping(pairs: list[str] | None) -> dict[str, str] | None:
-    """“名称=店名”“lng=X” → {字段: 列名}。字段可以写英文名，也可以写中文名。"""
+    """“名称=店名”“lng=X” → {字段: 列名}。字段可以写英文名，也可以写中文名；“地址=”表示不使用。"""
     if not pairs:
         return None
     from .tabular import FIELDS

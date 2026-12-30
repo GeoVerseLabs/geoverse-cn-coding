@@ -285,7 +285,7 @@ class Table:
                         try:
                             yield json.loads(line)
                         except json.JSONDecodeError as e:
-                            raise EditError(f"第 {i} 行不是合法的 JSON: {e.msg}") from e
+                            raise EditError(f"第 {i} 行不是合法的 JSON") from e
             else:
                 yield from _iter_json(f)
 
@@ -323,7 +323,7 @@ def _iter_json(f: io.TextIOBase) -> Iterator[Any]:
                 try:
                     yield json.loads(buf)  # 单个对象
                 except json.JSONDecodeError as e:
-                    raise EditError(f"不是合法的 JSON: {e.msg}（第 {e.lineno} 行）") from e
+                    raise EditError(f"不是合法的 JSON：第 {e.lineno} 行第 {e.colno} 个字符附近有语法错误") from e
                 return
             buf += more
             if len(buf) > MAX_RECORD:
@@ -333,7 +333,7 @@ def _iter_json(f: io.TextIOBase) -> Iterator[Any]:
         pos = 1
     else:
         raise EditError("不是合法的 JSON：应为数组或对象")
-    step = 1 << 20
+    step, n = 1 << 20, 1
     while True:
         while True:  # 跳过分隔符，必要时续读
             m = re.compile(r"[\s,]*").match(buf, pos)
@@ -353,14 +353,14 @@ def _iter_json(f: io.TextIOBase) -> Iterator[Any]:
         except json.JSONDecodeError as e:
             more = f.read(step)
             if not more:
-                raise EditError(f"不是合法的 JSON: {e.msg}") from e
+                raise EditError(f"第 {n} 条记录不是合法的 JSON，文件可能不完整") from e
             buf, pos = buf[pos:] + more, 0
             if len(buf) > MAX_RECORD:
-                raise EditError("单条记录过大，或 JSON 格式有误") from e
+                raise EditError(f"第 {n} 条记录过大，或者格式有误") from e
             step = min(step * 2, 16 << 20)  # 单条很大时成倍续读，避免反复解析
             continue
         yield obj
-        pos, step = end, 1 << 20
+        pos, step, n = end, 1 << 20, n + 1
 
 
 # ---------------------------------------------------------------------- Excel

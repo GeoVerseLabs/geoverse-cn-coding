@@ -56,7 +56,7 @@ class FileSpec:
     filename: str | None = None
     name: str | None = None  # 数据集名称，默认取文件名
     kind: str | None = None  # places | roads | boundaries | memory
-    mapping: dict[str, str] | None = None  # 字段 → 列名
+    mapping: dict[str, str] | None = None  # 字段 → 列名；没写到的字段自动识别，写成空字符串表示不用
     coordsys: str | None = None
     mode: str = "replace"
     sheet: str | None = None
@@ -65,23 +65,25 @@ class FileSpec:
     def open(self, index: AdminIndex) -> tuple[Table, str, dict[str, str]]:
         """(文件, 数据类型, 字段对应)。"""
         t = open_table(self.path, self.filename, self.sheet, self.header_row)
-        found = self.mapping
-        if found is None:
-            found = guess_mapping(t.columns, [v for _, v, _ in t.sample()])
+        given = self.mapping or {}
+        bad = [k for k in given if k not in FIELDS]
+        if bad:
+            raise EditError(f"未知字段: {'、'.join(bad)}；可用: {'、'.join(FIELDS)}")
+        chosen = {k: c for k, c in given.items() if c}
+        unknown = [c for c in chosen.values() if c not in t.columns]
+        if unknown:
+            raise EditError(f"文件里没有这些列: {'、'.join(unknown)}；现有的列: {'、'.join(t.columns)}")
+        drop = {*given, *(("lng", "lat") if "location" in chosen else ()), *(("location",) if {"lng", "lat"} & set(chosen) else ())}
+        guess = guess_mapping(t.columns, [v for _, v, _ in t.sample()])
+        found = {k: c for k, c in guess.items() if k not in drop and c not in chosen.values()} | chosen
         kind = self.kind
         if kind is None:
             regions = {a.name for a in index.by_code.values()}
             kind = guess_kind(t, found, lambda name: name.strip() in regions)
-        if self.mapping is None and kind == "roads" and "name" not in found and "road" in found:
-            found["name"] = found.pop("road")
         if kind not in KIND_FIELDS:
             raise EditError(f"数据类型只能是 {'、'.join(f'{k}（{KIND_NAMES[k]}）' for k in KINDS)}")
-        unknown = [c for c in found.values() if c not in t.columns]
-        if unknown:
-            raise EditError(f"文件里没有这些列: {'、'.join(unknown)}；现有的列: {'、'.join(t.columns)}")
-        bad = [k for k in found if k not in FIELDS]
-        if bad:
-            raise EditError(f"未知字段: {'、'.join(bad)}；可用: {'、'.join(KIND_FIELDS[kind])}")
+        if kind == "roads" and "name" not in found and "name" not in given and "road" in found:
+            found["name"] = found.pop("road")
         return t, kind, {k: c for k, c in found.items() if k in KIND_FIELDS[kind]}
 
 
@@ -97,7 +99,10 @@ def dataset_name(raw: str) -> str:
 
 def _default_name(filename: str) -> str:
     stem = re.sub(r"(\.(csv|tsv|txt|xlsx|xlsm|json|jsonl|ndjson|geojson|geojsonl))?(\.gz)?$", "", filename, flags=re.I)
-    return _BAD_NAME.sub("_", stem).strip()[:60] or "导入的数据"
+    try:
+        return dataset_name(_BAD_NAME.sub("_", stem).strip()[:60])
+    except EditError:  # 空的，或者恰好是保留名称
+        return "导入的数据"
 
 
 # ---------------------------------------------------------------------- 一行 → 要素
@@ -170,7 +175,7 @@ def inspect(spec: FileSpec, indexer: PlaceIndexer, db: sqlite3.Connection, regio
     """检查文件，返回识别结果、问题和预览。不写任何数据。"""
     t, kind, found = spec.open(indexer.index)
     issues = _Issues()
-    name = spec.name or _default_name(t.filename)
+    name = dataset_name(spec.name) if spec.name else _default_name(t.filename)
     exists = _existing(db, name)
     rows, parsed = [], []
     reader = Reader(kind, found, spec.coordsys, name)

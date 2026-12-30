@@ -18,6 +18,7 @@
   }
 }
 * { box-sizing: border-box; }
+a { color: var(--accent); }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI",
   "PingFang SC", "Microsoft YaHei", sans-serif; }
 header { display: flex; align-items: center; gap: 12px; padding: 10px 20px; background: var(--panel);
@@ -81,6 +82,34 @@ pre { background: var(--code); padding: 10px; border-radius: 6px; overflow: auto
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; }
+.panel h3 { font-size: 14px; margin: 16px 0 6px; }
+.small { font-size: 12px; }
+.options { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr)); gap: 10px; margin: 12px 0; }
+.option { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; }
+.option input { margin-top: 4px; flex: none; }
+.option > div { min-width: 0; }
+.option label { font-weight: 600; cursor: pointer; }
+.option p { margin: 2px 0 0; }
+.picker { position: relative; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 8px; max-width: 720px; }
+.picker input { border: 0; outline: 0; flex: 1; min-width: 200px; padding: 2px 0; }
+.picker:focus-within { outline: 2px solid var(--accent); outline-offset: -1px; }
+.picker ul { position: absolute; left: 0; right: 0; top: 100%; z-index: 4; box-shadow: 0 6px 18px rgba(0,0,0,.12); }
+.chip { display: inline-flex; gap: 4px; align-items: center; background: var(--accent-bg); color: var(--accent); border-radius: 12px; padding: 1px 4px 1px 10px; }
+.chip button { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0 6px; }
+.drop { display: block; border: 1px dashed var(--line); border-radius: var(--radius); padding: 22px 16px; text-align: center; cursor: pointer; }
+.drop:hover, .drop.over, .drop:focus-within { border-color: var(--accent); background: var(--accent-bg); }
+.drop.off { opacity: .5; pointer-events: none; }
+.drop input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.scroll { overflow-x: auto; margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius); }
+.scroll td, .scroll th { white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.scroll th { vertical-align: top; }
+.scroll th select { display: block; margin-top: 4px; max-width: 180px; font-weight: 400; }
+.scroll th select.on { border-color: var(--accent); color: var(--accent); }
+.issues { list-style: none; margin: 10px 0 0; padding: 0; }
+.issues li { margin: 4px 0; }
+progress { width: 100%; height: 8px; accent-color: var(--accent); margin: 10px 0 4px; }
+input.need, select.need { border-color: var(--danger); }
 @media (max-width: 720px) {
   form.fields { grid-template-columns: 1fr; }
   form.fields label { text-align: left; }
@@ -107,6 +136,7 @@ pre { background: var(--code); padding: 10px; border-radius: 6px; overflow: auto
   <nav id="tabs">
     <button data-tab="overview" class="active">概览</button>
     <button data-tab="places">要素</button>
+    <button data-tab="imports">数据导入</button>
     <button data-tab="memory">确认结果</button>
     <button data-tab="review">待审核<span id="reviewBadge" class="badge hidden"></span></button>
     <button data-tab="changes">变更记录</button>
@@ -166,6 +196,71 @@ pre { background: var(--code); padding: 10px; border-radius: 6px; overflow: auto
     </div>
   </section>
 
+  <!-- 数据导入 -->
+  <section data-view="imports" class="hidden">
+    <div id="importOff" class="banner hidden"></div>
+
+    <div class="panel hidden" id="jobPanel">
+      <div class="row"><h2 id="jobTitle" style="margin:0"></h2><span id="jobBadge" class="badge"></span><span class="spacer"></span>
+        <button class="btn small danger" id="jobCancel">取消</button><button class="btn small" id="jobHide">收起</button></div>
+      <progress id="jobBar" max="1" value="0"></progress>
+      <div id="jobStage" class="muted" role="status"></div>
+      <div id="jobResult"></div>
+    </div>
+
+    <div class="panel"><h2>一键导入公开数据</h2>
+      <p class="muted">选好地区，自动下载、清洗并写入。同一地区再次导入就是更新，在线修改过的内容会保留。</p>
+      <form id="sourceForm" autocomplete="off">
+        <div class="picker suggest" id="regionPicker">
+          <input id="regionInput" placeholder="输入省、市、区县名称，如 深圳" aria-label="地区">
+          <ul id="regionHits" class="hidden"></ul>
+        </div>
+        <div id="sourceList" class="options"></div>
+        <div class="row"><button class="btn primary" type="submit" id="sourceGo">开始导入</button>
+          <span id="sourceHint" class="muted"></span></div>
+      </form>
+    </div>
+
+    <div class="panel"><h2>导入自己的数据</h2>
+      <p class="muted">支持 CSV、Excel（xlsx）、JSON、GeoJSON，以及 <code>cngeocoder fetch</code> 生成的数据包。列名和坐标系会自动识别，确认后才写入。
+        <a href="#" id="template">下载表格模板</a></p>
+      <label class="drop" id="drop"><input type="file" id="importFile"><span id="dropText">把文件拖到这里，或点击选择</span></label>
+      <div id="fileCheck" class="hidden" style="margin-top:14px">
+        <div class="row"><b id="fileName"></b><span id="fileInfo" class="muted"></span><span class="spacer"></span>
+          <button class="btn small" type="button" id="fileDrop">放弃</button></div>
+        <form id="fileForm" class="fields" style="margin-top:12px;max-width:760px" autocomplete="off">
+          <label for="fName">数据集名称</label>
+          <div class="row"><input id="fName" name="name" maxlength="60" style="flex:1"><span id="fExists" class="muted small"></span></div>
+          <label for="fKind">类型</label>
+          <select id="fKind" name="kind"><option value="places">地点（门店、小区、门牌等）</option><option value="roads">道路</option>
+            <option value="boundaries">行政区边界</option><option value="memory">确认结果（地址写法和坐标的对应）</option></select>
+          <label for="fSheet" class="sheetOnly">工作表</label><select id="fSheet" name="sheet" class="sheetOnly"></select>
+          <label for="fHeader" class="tableOnly">表头在第几行</label>
+          <input id="fHeader" name="header_row" type="number" min="1" class="tableOnly" style="width:90px">
+          <label for="fCs">坐标系</label>
+          <div><select id="fCs" name="coordsys" style="max-width:100%"></select><div id="fCsWhy" class="muted small"></div></div>
+          <label for="fMode" class="existsOnly">已有同名数据集</label>
+          <select id="fMode" name="mode" class="existsOnly"><option value="replace">整体替换：删除旧数据，写入文件里的全部行</option>
+            <option value="merge">增量更新：按编号更新，加入新的行，不删除旧数据</option></select>
+        </form>
+        <ul id="fileIssues" class="issues"></ul>
+        <div class="scroll" id="filePreviewBox"><table id="filePreview"></table></div>
+        <div id="packSets"></div>
+        <div class="row"><button class="btn primary" type="button" id="fileGo">导入</button><span id="fileHint" class="muted"></span></div>
+      </div>
+    </div>
+
+    <div class="panel"><h2>已有数据</h2>
+      <div style="overflow-x:auto"><table><thead><tr><th>数据集</th><th>类型</th><th class="num">条数</th><th class="wide-only">来源与许可</th>
+        <th class="wide-only">导入时间</th><th></th></tr></thead><tbody id="datasetsBody"></tbody></table></div>
+    </div>
+
+    <div class="panel"><details><summary>其他数据从哪里来</summary><div id="otherSources"></div></details></div>
+    <div class="panel"><details><summary>导入记录</summary>
+      <div style="overflow-x:auto"><table><thead><tr><th>时间</th><th>内容</th><th>状态</th><th>操作人</th><th>结果</th></tr></thead>
+        <tbody id="jobsBody"></tbody></table></div></details></div>
+  </section>
+
   <!-- 确认结果 -->
   <section data-view="memory" class="hidden">
     <div class="panel"><h2>新增确认结果</h2>
@@ -212,7 +307,7 @@ pre { background: var(--code); padding: 10px; border-radius: 6px; overflow: auto
   <section data-view="changes" class="hidden">
     <div class="panel">
       <div class="row">
-        <p class="muted" style="flex:1;margin:0">在线编辑的全部记录。重建数据文件前导出，建库时加 <code>--edits 导出的文件</code> 重放，编辑不会丢失。</p>
+        <p class="muted" style="flex:1;margin:0">在线编辑和导入的全部记录。重建数据文件时加 <code>--keep</code>，导入的数据和在线编辑都会保留；也可以导出后用 <code>--edits</code> 重放在线编辑。</p>
         <button class="btn" id="exportChanges">导出 JSONL</button>
       </div>
     </div>
@@ -293,7 +388,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const KIND = {poi: "POI", address: "门牌", road: "道路"};
 const OP = {"place.upsert": "新增/修改要素", "place.delete": "删除要素", "memory.upsert": "写入确认结果",
-            "memory.delete": "删除确认结果", "review.resolve": "审核"};
+            "memory.delete": "删除确认结果", "review.resolve": "审核", "dataset.import": "导入数据集", "dataset.delete": "删除数据集"};
 const PAGE = 20;
 const state = {key: null, me: null, editable: false, places: 0, memory: 0, review: 0, changes: 0, editing: null};
 
@@ -356,15 +451,18 @@ function show(tab) {
   $$("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   $$("[data-view]").forEach(v => v.classList.toggle("hidden", v.dataset.view !== tab));
   history.replaceState(null, "", "#" + tab);
-  ({overview: refreshOverview, places: loadPlaces, memory: loadMemory, review: loadReview, changes: loadChanges}[tab] || (() => {}))();
+  readonlyBanner(tab);
+  ({overview: refreshOverview, places: loadPlaces, imports: loadImports, memory: loadMemory, review: loadReview, changes: loadChanges}[tab] || (() => {}))();
 }
+// 数据导入页有自己的说明，不重复显示只读提示
+function readonlyBanner(tab) { $("#readonlyBanner").classList.toggle("hidden", state.editable || tab === "imports"); }
 $$("#tabs button").forEach(b => b.onclick = () => show(b.dataset.tab));
 $("#coordsys").value = pref("cng_cs") || "gcj02";
 $("#coordsys").onchange = () => { pref("cng_cs", cs()); show(location.hash.slice(1)); };
 
 function setEditable(on) {
   state.editable = on;
-  $("#readonlyBanner").classList.toggle("hidden", on);
+  readonlyBanner(location.hash.slice(1));
   $("#modeBadge").textContent = on ? "可编辑" : "只读";
   $("#modeBadge").className = "badge " + (on ? "ok" : "warn");
   $$(".write").forEach(b => b.disabled = !on);
@@ -524,6 +622,314 @@ $("#regionList").addEventListener("click", e => {
   placeForm.adcode.value = li.dataset.code; $("#regionList").classList.add("hidden");
 });
 placeForm.adcode.addEventListener("blur", () => setTimeout(() => $("#regionList").classList.add("hidden"), 200));
+
+// ---------------------------------------------------------------- 数据导入
+const DATA_KIND = {places: "地点", roads: "道路", boundaries: "边界", memory: "确认结果", divisions: "行政区划"};
+const ORIGIN = {source: ["一键导入", "accent"], file: ["文件导入", "ok"], build: ["建库", ""], manual: ["在线新增", "warn"]};
+const JOB = {queued: ["等待中", ""], running: ["进行中", "accent"], done: ["完成", "ok"], failed: ["失败", "danger"],
+             cancelled: ["已取消", "warn"], interrupted: ["中断", "danger"]};
+const num = v => (v || 0).toLocaleString();
+const active = j => j.status === "queued" || j.status === "running";
+// file 是上传后的检查结果；mapping、coordsys 只在用户改过之后才有值，否则由服务端识别
+const imp = {info: null, regions: [], job: null, file: null, mapping: null, coordsys: null, sets: []};
+
+async function loadImports() {
+  const [info, jobs] = await Promise.all([api("/v1/admin/sources"), api("/v1/admin/imports?limit=20"), loadDatasets()]);
+  const first = !imp.info, status = info.import;
+  imp.info = info;
+  $("#importOff").textContent = status.reason || ""; $("#importOff").classList.toggle("hidden", status.enabled);
+  $("#dropText").textContent = `把文件拖到这里，或点击选择（最大 ${status.max_mb} MB）`;
+  if (first) renderSources();
+  renderJobs(jobs.items);
+  importControls();
+  const running = jobs.items.find(active);
+  if (running) follow(running.id);
+}
+/** 能不能点：服务不能导入、有任务在进行时停用。 */
+function importControls() {
+  const st = imp.info ? imp.info.import : {enabled: false}, busy = !!imp.job, off = !st.enabled || busy;
+  $("#sourceGo").disabled = off || (!!st.sources_reason && chosenSources().some(s => s.regional));
+  $("#sourceHint").textContent = st.sources_reason && st.enabled ? st.sources_reason : "一个城市约需 1~2 分钟，期间查询不受影响";
+  $("#drop").classList.toggle("off", !st.enabled); $("#importFile").disabled = !st.enabled;
+  $$("#datasetsBody button[data-del], #datasetsBody button[data-again]").forEach(b => b.disabled = off);
+  fileControls();
+}
+
+// 数据源与地区
+function renderSources() {
+  $("#sourceList").innerHTML = imp.info.auto.map(s => {
+    const locked = !s.regional && state.me.regions;  // 全国一份的数据只有全局管理员能更新
+    return `<div class="option"><input type="checkbox" id="src-${esc(s.key)}" value="${esc(s.key)}" ${s.default ? "checked" : ""} ${locked ? "disabled" : ""}>
+      <div><label for="src-${esc(s.key)}">${esc(s.title)}</label>${s.regional ? "" : ' <span class="badge">全国，不用选地区</span>'}
+        <p>${esc(s.what)}</p>${s.note ? `<p class="muted small">${esc(s.note)}</p>` : ""}
+        <p class="muted small">来源：<a href="${esc(s.homepage)}" target="_blank" rel="noopener">${esc(s.origin)}</a><br>
+          许可：<a href="${esc(s.license_url)}" target="_blank" rel="noopener">${esc(s.license)}</a></p></div></div>`;
+  }).join("");
+  const MODE = {builtin: "已内置", manual: "自行获取", online: "在线查询"};
+  $("#otherSources").innerHTML = `<table><tbody>` + imp.info.others.map(s => `<tr><td style="min-width:150px">${s.homepage
+    ? `<a href="${esc(s.homepage)}" target="_blank" rel="noopener">${esc(s.title)}</a>` : esc(s.title)}<br><span class="badge">${esc(MODE[s.mode] || s.mode)}</span></td>
+    <td>${esc(s.what)}${s.how ? `<div class="muted">${esc(s.how)}</div>` : ""}</td><td class="muted wide-only">${esc(s.license)}</td></tr>`).join("") + "</tbody></table>";
+}
+const chosenSources = () => $$("#sourceList input:checked").map(i => imp.info.auto.find(s => s.key === i.value));
+$("#sourceList").addEventListener("change", importControls);
+
+function renderRegions() {
+  $$("#regionPicker .chip").forEach(c => c.remove());
+  $("#regionInput").insertAdjacentHTML("beforebegin", imp.regions.map((r, i) =>
+    `<span class="chip">${esc(r.name)}<button type="button" data-i="${i}" aria-label="移除 ${esc(r.name)}">×</button></span>`).join(""));
+  $("#regionInput").placeholder = imp.regions.length ? "" : "输入省、市、区县名称，如 深圳";
+}
+function addRegion(code, name) {
+  if (!imp.regions.some(r => r.code === code)) imp.regions.push({code, name});
+  $("#regionInput").value = ""; $("#regionHits").classList.add("hidden"); renderRegions(); $("#regionInput").focus();
+}
+let hitTimer;
+$("#regionInput").addEventListener("input", () => {
+  clearTimeout(hitTimer);
+  const q = $("#regionInput").value.trim();
+  if (!q) return $("#regionHits").classList.add("hidden");
+  hitTimer = setTimeout(async () => {
+    const d = await api("/v1/admin/regions?" + qs({q, limit: 60}));
+    if (q !== $("#regionInput").value.trim()) return;
+    const hits = d.items.filter(r => r.level < 4).slice(0, 10);
+    $("#regionHits").innerHTML = hits.map(r => `<li data-code="${esc(r.adcode)}" data-name="${esc(r.name)}">${esc(r.full_name)}</li>`).join("")
+      || `<li class="muted">没有找到，最小可以选到区县</li>`;
+    $("#regionHits").classList.remove("hidden");
+  }, 150);
+});
+$("#regionInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    const li = $("#regionHits li[data-code]");
+    if ($("#regionInput").value.trim()) { e.preventDefault(); if (li && !$("#regionHits").classList.contains("hidden")) addRegion(li.dataset.code, li.dataset.name); }
+  }
+  if (e.key === "Backspace" && !$("#regionInput").value && imp.regions.length) { imp.regions.pop(); renderRegions(); }
+});
+$("#regionHits").addEventListener("mousedown", e => {
+  const li = e.target.closest("li[data-code]"); e.preventDefault(); if (li) addRegion(li.dataset.code, li.dataset.name);
+});
+$("#regionInput").addEventListener("blur", () => $("#regionHits").classList.add("hidden"));
+$("#regionPicker").addEventListener("click", e => {
+  if (e.target.dataset.i !== undefined) { imp.regions.splice(+e.target.dataset.i, 1); renderRegions(); }
+  $("#regionInput").focus();
+});
+$("#sourceForm").addEventListener("submit", e => {
+  e.preventDefault();
+  const picked = chosenSources(), regional = picked.some(s => s.regional);
+  if (!picked.length) return toast("请至少选一种数据");
+  if (regional && !imp.regions.length) { $("#regionInput").focus(); return toast("请先选择地区"); }
+  startSources(regional ? imp.regions.map(r => r.code) : [], picked);
+});
+function startSources(regions, picked) {
+  const whole = picked.find(s => !s.regional);
+  if (whole && !confirm(`${whole.title}\n\n${whole.note}。\n\n确定更新吗？`)) return;
+  return start("/v1/admin/imports/sources", {method: "POST", body: {regions, sources: picked.map(s => s.key)}});
+}
+
+// 任务
+async function start(path, opts) {
+  try { const j = await api(path, opts); follow(j.id); return true; }
+  catch (err) { toast(err.message, 6000); return false; }
+}
+/** 每秒查一次进度，直到任务结束、并且服务已经加载了新数据。 */
+async function follow(id) {
+  if (imp.job === id) return;
+  imp.job = id; importControls();
+  $("#jobPanel").classList.remove("hidden");
+  let j = null;
+  for (let failed = 0, waited = 0; imp.job === id && state.key;) {
+    try { j = await api("/v1/admin/imports/" + id); failed = 0; } catch (err) { if (++failed > 5) { toast(err.message, 5000); break; } }
+    if (j) {
+      renderJob(j, waited > 30);
+      if (!active(j) && (j.status !== "done" || j.live || ++waited > 31)) break;
+    }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  if (imp.job !== id) return;
+  imp.job = null;
+  if (state.key) { await refreshOverview(); if (location.hash === "#imports") await loadImports(); }
+}
+function renderJob(j, late) {
+  const [label, cls] = JOB[j.status] || [j.status, ""], loading = j.status === "done" && !j.live;
+  imp.shown = j;
+  $("#jobTitle").textContent = j.kind === "delete" ? j.title : "导入 " + j.title;
+  $("#jobBadge").textContent = loading && !late ? "正在加载" : label; $("#jobBadge").className = "badge " + cls;
+  $("#jobBar").classList.toggle("hidden", !active(j)); $("#jobBar").value = j.progress || 0;
+  $("#jobStage").textContent = active(j) ? (j.cancelling ? "正在取消…" : [j.stage, j.message].filter(Boolean).join("，"))
+    : j.error || (late && loading ? "数据已经写入，但服务还没有加载。请稍后刷新页面，如果一直不生效请查看服务日志" : loading ? "数据已经写入，服务正在加载" : "");
+  $("#jobCancel").classList.toggle("hidden", !active(j)); $("#jobCancel").disabled = !!j.cancelling;
+  $("#jobHide").classList.toggle("hidden", active(j));
+  $("#jobResult").innerHTML = j.result ? jobResult(j.result) : "";
+}
+function jobResult(r) {
+  if (r.deleted) return `<p>已删除 ${num(r.deleted.rows)} 条</p>`;
+  const rows = (r.datasets || []).map(d => {
+    if (d.kind === "divisions") return `<li><b>${esc(d.title || d.name)}</b>：共 ${num(d.divisions)} 个，新增 ${num(d.added)}，更名 ${num(d.renamed)}，换编码 ${num(d.recoded)}，撤销 ${num(d.dropped)}</li>`;
+    const extra = [["更新", d.updated], ["删除旧数据", d.removed], ["保留在线修改", d.kept_edits], ["跳过", d.skipped]].filter(([, n]) => n).map(([k, n]) => `，${k} ${num(n)}`).join("");
+    const why = Object.entries(d.reasons || {}).map(([k, n]) => {
+      const lines = (d.samples || []).filter(s => s.reason === k && s.line).map(s => s.line).slice(0, 5);
+      return `<div class="muted small">跳过 ${num(n)} 条：${esc(k)}${lines.length ? `（第 ${lines.join("、")} 行${n > lines.length ? "等" : ""}）` : ""}</div>`;
+    }).join("");
+    return `<li><b>${esc(d.title || d.name)}</b>：写入 ${num(d.written)} 条${extra}${why}</li>`;
+  }).join("");
+  return `<ul class="issues">${rows}${(r.missing || []).map(m => `<li class="muted">没有取到：${esc(m)}</li>`).join("")}</ul>`;
+}
+$("#jobCancel").onclick = async () => {
+  try { await api(`/v1/admin/imports/${imp.shown.id}/cancel`, {method: "POST"}); $("#jobCancel").disabled = true; $("#jobStage").textContent = "正在取消…"; }
+  catch (err) { toast(err.message); }
+};
+$("#jobHide").onclick = () => $("#jobPanel").classList.add("hidden");
+function renderJobs(items) {
+  $("#jobsBody").innerHTML = items.map(j => {
+    const [label, cls] = JOB[j.status] || [j.status, ""];
+    return `<tr><td style="white-space:nowrap">${esc(time(j.created_at))}</td><td>${esc(j.title)}</td><td><span class="badge ${cls}">${esc(label)}</span></td>
+      <td>${esc(j.actor || "")}</td><td>${j.error ? esc(j.error) : j.result ? jobResult(j.result) : esc(j.stage)}</td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="muted">还没有导入过</td></tr>`;
+}
+
+// 文件
+function uploadFile(file) {
+  return new Promise((ok, fail) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/v1/admin/imports/files?" + qs({filename: file.name}));
+    x.setRequestHeader("Authorization", "Bearer " + state.key);
+    x.setRequestHeader("Content-Type", "application/octet-stream");
+    x.upload.onprogress = e => { $("#dropText").textContent = e.loaded < e.total ? `正在上传 ${Math.floor(e.loaded / e.total * 100)}%` : "正在检查…"; };
+    x.onerror = () => fail(new Error("上传中断，请检查网络后重试"));
+    x.onload = () => {
+      let d = {}; try { d = JSON.parse(x.responseText); } catch (e) {}
+      x.status < 300 ? ok(d) : fail(new Error(typeof d.detail === "string" ? d.detail : `上传失败（HTTP ${x.status}）`));
+    };
+    x.send(file);
+  });
+}
+async function takeFile(file) {
+  const max = imp.info.import.max_mb;
+  if (file.size > max * 1048576) return toast(`文件超过 ${max} MB 的上限，可以拆分后上传，或在服务器上用 cngeocoder import 导入`, 7000);
+  $("#drop").classList.add("off"); $("#dropText").textContent = "正在上传…";
+  try { await dropFile(); showFile(await uploadFile(file)); }
+  catch (err) { toast(err.message, 7000); }
+  $("#importFile").value = "";
+  importControls(); $("#dropText").textContent = `把文件拖到这里，或点击选择（最大 ${max} MB）`;
+}
+$("#importFile").onchange = e => { if (e.target.files[0]) takeFile(e.target.files[0]); };
+for (const [name, on] of [["dragover", true], ["dragleave", false], ["drop", false]])
+  $("#drop").addEventListener(name, e => {
+    e.preventDefault(); $("#drop").classList.toggle("over", on);
+    if (name === "drop" && e.dataTransfer.files[0]) takeFile(e.dataTransfer.files[0]);
+  });
+async function dropFile() {
+  const f = imp.file; imp.file = imp.mapping = imp.coordsys = null;
+  $("#fileCheck").classList.add("hidden");
+  if (f) await api("/v1/admin/imports/files/" + f.file.id, {method: "DELETE"}).catch(() => {});
+}
+$("#fileDrop").onclick = dropFile;
+
+const size = n => n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
+const fileForm = $("#fileForm");
+function showFile(d) {
+  imp.file = d;
+  const c = d.check;
+  $("#fileCheck").classList.remove("hidden");
+  $("#fileName").textContent = d.file.filename;
+  fileForm.classList.toggle("hidden", !c); $("#filePreviewBox").classList.toggle("hidden", !c); $("#fileIssues").classList.toggle("hidden", !c);
+  $("#packSets").innerHTML = c ? "" : `<table><thead><tr><th></th><th>数据</th><th>类型</th><th class="num">条数</th><th class="wide-only">许可</th></tr></thead><tbody>` +
+    d.pack.datasets.map(s => `<tr><td><input type="checkbox" checked value="${esc(s.name)}" aria-label="${esc(s.title)}"></td><td>${esc(s.title)}</td><td>${esc(DATA_KIND[s.kind] || s.kind)}</td>
+      <td class="num">${num(s.rows)}</td><td class="wide-only muted">${esc(s.license || "")}</td></tr>`).join("") + "</tbody></table>";
+  if (!c) { $("#fileInfo").textContent = `数据包，${size(d.file.size)}`; return fileControls(); }
+  $("#fileInfo").textContent = [size(d.file.size), c.format, c.encoding, c.geometry.join("、"), `已检查${c.more ? "前" : "全部"} ${num(c.checked)} 行`].filter(Boolean).join("，");
+  fileForm.name.value = c.name; fileForm.kind.value = c.kind;
+  $("#fExists").textContent = c.exists ? `已有 ${num(c.exists.rows)} 条` : "新建";
+  $$(".existsOnly").forEach(el => el.classList.toggle("hidden", !c.exists));
+  $$(".tableOnly").forEach(el => el.classList.toggle("hidden", !c.header_row));
+  $$(".sheetOnly").forEach(el => el.classList.toggle("hidden", c.sheets.length < 2));
+  fileForm.sheet.innerHTML = c.sheets.map(s => `<option ${s === c.sheet ? "selected" : ""}>${esc(s)}</option>`).join("");
+  fileForm.header_row.value = c.header_row || "";
+  fileForm.coordsys.innerHTML = (c.coordsys.value ? "" : `<option value="">请选择</option>`) +
+    c.coordsys.options.map(o => `<option value="${esc(o.value)}" ${o.value === c.coordsys.value ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+  fileForm.coordsys.classList.toggle("need", !c.coordsys.value);
+  $("#fCsWhy").textContent = c.coordsys.reason || "";
+  const LEVEL = {error: ["需要处理", "danger"], warning: ["注意", "warn"], info: ["提示", ""]};
+  $("#fileIssues").innerHTML = c.issues.map(i => `<li><span class="badge ${LEVEL[i.level][1]}">${LEVEL[i.level][0]}</span> ${esc(i.message)}` +
+    (i.lines && i.lines.length ? ` <span class="muted">${num(i.count)} 行：第 ${i.lines.join("、")} 行${i.count > i.lines.length ? "等" : ""}</span>` : "") + "</li>").join("");
+  const used = Object.fromEntries(Object.entries(c.mapping).map(([k, col]) => [col, k]));
+  $("#filePreview").innerHTML = `<thead><tr>${c.columns.map((col, i) => `<th>${esc(col)}<select data-col="${i}" class="${used[col] ? "on" : ""}" aria-label="${esc(col)} 对应的字段">
+      <option value="">不使用</option>${c.fields.map(f => `<option value="${esc(f.key)}" ${used[col] === f.key ? "selected" : ""}>${esc(f.label)}</option>`).join("")}</select></th>`).join("")}</tr></thead>
+    <tbody>${c.preview.slice(0, 5).map(r => `<tr>${c.columns.map(col => `<td title="${esc(r.values[col])}">${esc(r.values[col])}</td>`).join("")}</tr>`).join("")}</tbody>`;
+  $("#filePreviewBox").classList.toggle("hidden", !c.columns.length);
+  fileControls();
+}
+function fileControls() {
+  const d = imp.file, c = d && d.check, blocked = c && c.issues.some(i => i.level === "error");
+  $("#fileGo").disabled = !d || !!imp.job || !(imp.info && imp.info.import.enabled) || !!blocked || !!(c && !c.coordsys.value) ||
+    !!(d && d.pack && !$$("#packSets input:checked").length);
+  $("#fileHint").textContent = !d ? "" : imp.job ? "有任务在进行，等它结束后再导入" : blocked ? "先处理上面标出的问题" : c && !c.coordsys.value ? "请先选择坐标系" : "";
+}
+$("#packSets").addEventListener("change", fileControls);
+/** 按界面上的设置重新检查。换了工作表、表头或类型后，字段对应重新识别。 */
+async function recheck(patch, keepMapping) {
+  const c = imp.file.check;
+  if (!keepMapping) imp.mapping = null;
+  const body = {name: fileForm.name.value.trim() || null, kind: fileForm.kind.value, sheet: c.sheets.length > 1 ? fileForm.sheet.value : null,
+    header_row: c.header_row ? +fileForm.header_row.value || null : null, coordsys: imp.coordsys || null, mapping: imp.mapping, ...patch};
+  try { showFile(await api(`/v1/admin/imports/files/${imp.file.file.id}/inspect`, {method: "POST", body})); }
+  catch (err) { toast(err.message, 5000); showFile(imp.file); }
+}
+fileForm.addEventListener("submit", e => e.preventDefault());
+fileForm.addEventListener("change", e => {
+  const k = e.target.name;
+  if (k === "mode") return;
+  if (k === "coordsys") imp.coordsys = e.target.value;
+  recheck(k === "sheet" ? {kind: null, header_row: null} : {}, k === "coordsys" || k === "name");
+});
+$("#filePreview").addEventListener("change", e => {
+  const c = imp.file.check, col = c.columns[+e.target.dataset.col], key = e.target.value;
+  const m = Object.fromEntries(c.fields.map(f => [f.key, c.mapping[f.key] || ""]));  // 空字符串表示不使用
+  for (const k in m) if (m[k] === col) m[k] = "";
+  if (key) m[key] = col;
+  imp.mapping = m; recheck({}, true);
+});
+$("#fileGo").onclick = async () => {
+  const d = imp.file, c = d.check;
+  const body = c ? {name: fileForm.name.value.trim() || null, kind: c.kind, sheet: c.sheets.length > 1 ? c.sheet : null, header_row: c.header_row, coordsys: c.coordsys.value,
+                    mapping: Object.fromEntries(c.fields.map(f => [f.key, c.mapping[f.key] || ""])), mode: c.exists ? fileForm.mode.value : "replace"}
+                 : {only: $$("#packSets input:checked").map(i => i.value)};
+  $("#fileGo").disabled = true;
+  if (await start("/v1/admin/imports/files/" + d.file.id, {method: "POST", body})) {
+    imp.file = imp.mapping = imp.coordsys = null; $("#fileCheck").classList.add("hidden"); $("#jobPanel").scrollIntoView({block: "center"});
+  }
+  fileControls();
+};
+$("#template").onclick = e => {
+  e.preventDefault();
+  const rows = [["编号", "名称", "别名", "地址", "经度", "纬度"], ["A001", "示例门店（中关村店）", "中关村店|村店", "北京市海淀区中关村大街1号", "116.316833", "39.982890"]];
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r => r.join(",")).join("\r\n") + "\r\n"], {type: "text/csv"}));
+  a.download = "地点模板.csv"; a.click(); URL.revokeObjectURL(a.href);
+};
+
+// 数据集
+async function loadDatasets() {
+  imp.sets = (await api("/v1/admin/datasets")).items;
+  $("#datasetsBody").innerHTML = imp.sets.map((d, i) => {
+    const [label, cls] = ORIGIN[d.origin] || [d.origin, ""], here = d.kind === "places" || d.kind === "roads", own = d.imported_at && d.kind !== "divisions";
+    return `<tr><td>${esc(d.title || d.name)}${d.title && d.title !== d.name ? `<div class="muted small mono">${esc(d.name)}</div>` : ""}</td>
+      <td>${esc(DATA_KIND[d.kind] || d.kind)}</td><td class="num">${num(d.rows)}</td>
+      <td class="wide-only"><span class="badge ${cls}">${esc(label)}</span> ${d.release ? `<span class="muted small">版本 ${esc(d.release)}</span>` : ""}
+        ${d.license ? `<div class="muted small">${esc(d.license)}<br>${esc(d.attribution || "")}</div>` : ""}</td>
+      <td class="wide-only">${esc(time(d.imported_at))}<div class="muted small">${esc(d.actor || "")}</div></td>
+      <td style="white-space:nowrap">${here ? `<button class="btn small" data-view-source="${i}">查看</button> ` : ""}
+        ${d.origin === "source" ? `<button class="btn small" data-again="${i}">更新</button> ` : ""}
+        ${own ? `<button class="btn small danger" data-del="${i}">删除</button>` : ""}</td></tr>`;
+  }).join("") || `<tr><td colspan="6" class="muted">还没有数据</td></tr>`;
+  importControls();
+}
+$("#datasetsBody").addEventListener("click", e => {
+  const t = e.target.dataset, d = imp.sets[t.viewSource ?? t.again ?? t.del];
+  if (!d) return;
+  if (t.viewSource) { const f = $("#placeFilter"); f.reset(); f.source.value = d.name; state.places = 0; show("places"); }
+  if (t.again) startSources(d.region ? [d.region.adcode] : [], [imp.info.auto.find(s => s.key === d.source)]);
+  if (t.del && confirm(`删除“${d.title || d.name}”？\n\n共 ${num(d.rows)} 条，包括其中在线修改过的内容。`)) start("/v1/admin/datasets/" + encodeURIComponent(d.name), {method: "DELETE"});
+});
 
 // ---------------------------------------------------------------- 确认结果
 async function loadMemory() {

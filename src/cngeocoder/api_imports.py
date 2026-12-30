@@ -24,7 +24,8 @@ class FileOptions(BaseModel):
     name: str | None = Field(None, max_length=60, description="数据集名称，默认取文件名")
     kind: Literal["places", "roads", "boundaries", "memory"] | None = Field(
         None, description="places 地点、roads 道路、boundaries 行政区边界、memory 确认结果")
-    mapping: dict[str, str] | None = Field(None, description="字段 → 列名，如 {\"name\": \"店名\", \"lng\": \"X\"}")
+    mapping: dict[str, str] | None = Field(None, description="字段 → 列名，如 {\"name\": \"店名\", \"lng\": \"X\"}。"
+                                                            "没写到的字段自动识别，写成空字符串表示不使用")
     coordsys: str | None = Field(None, description="wgs84 / gcj02 / bd09 / cgcs2000")
     sheet: str | None = Field(None, max_length=100, description="Excel 工作表")
     header_row: int | None = Field(None, ge=1, description="表头所在行，从 1 开始")
