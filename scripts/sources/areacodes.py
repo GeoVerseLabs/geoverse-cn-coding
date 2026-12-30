@@ -50,25 +50,25 @@ def load_records(text: str) -> list[dict]:
 
 
 def resolve(rec: dict, by_code: dict[str, list[dict]], depth: int = 0) -> list[str]:
-    """沿“变更/弃用 → 新代码”链条找到现行编码（同一代码可能在不同年份指代不同区域，按年份取记录）。"""
+    """沿“变更/弃用 → 新代码”链条找到现行编码，主要去向在前（同一代码可能在不同年份指代不同区域，按年份取记录）。"""
     if depth > 12:
         return []
     if rec["end"] is None:
         return [rec["code"]]
     year = rec["end"]
-    if rec["status"] == "变更":
-        nxt = _at(by_code, rec["code"], year)
-        return resolve(nxt, by_code, depth + 1) if nxt and nxt is not rec else []
     out: list[str] = []
-    for part in filter(None, rec["new"].split(";")):
-        m = re.match(r"(\d{6})(?:\[(\d{4})\])?", part)
-        if not m:
-            continue
-        nxt = _at(by_code, m.group(1), int(m.group(2) or year))
+    if rec["status"] == "变更":
+        # 代码没变、只是改名：接上同一年开始的那条。隔了几年才出现的是别的地方复用了这个代码
+        nxt = next((r for r in by_code[rec["code"]] if r["start"] == year), None)
+        out = resolve(nxt, by_code, depth + 1) if nxt else []
+    parts = []
+    for m in re.finditer(r"(\d{6})(\[\d{4}\])?", rec["new"]):
+        nxt = _at(by_code, m.group(1), int(m.group(2)[1:-1]) if m.group(2) else year)
         if nxt is not None:
-            for c in resolve(nxt, by_code, depth + 1):
-                if c not in out:
-                    out.append(c)
+            # 带年份的（310101[1984]）是撤销之前分批划走的部分，排在最后；同时拆成几个的，同名的在前（抚宁县 → 抚宁区）
+            parts.append((m.group(2) is not None, nxt["name"][:-1] != rec["name"][:-1], len(parts), nxt))
+    for *_, nxt in sorted(parts, key=lambda p: p[:3]):
+        out += [c for c in resolve(nxt, by_code, depth + 1) if c not in out]
     return out
 
 
@@ -129,23 +129,24 @@ def main() -> int:
 
     # 2. 历史名称别名
     current_names = {r["name"] for r in current} | {n for n, _ in dictionary.values()}
-    valid = set(dictionary) | {e[0] for e in extra}
+    names = {c: n for c, (n, _) in dictionary.items()} | {e[0]: e[1] for e in extra}
     cand: dict[str, dict[str, tuple[str, int]]] = defaultdict(dict)
     for r in recs:
         if r["end"] is None or r["name"] in current_names or r["name"] in GENERIC or len(r["name"]) <= 2:
             continue
         targets = [native(c, _level_of(c)) for c in resolve(r, by_code)]
-        targets = [c for c in targets if c in valid]
+        targets = [c for c in targets if c in names]
         if not targets:
             continue
-        # 拆分时取第一个继承者（通常是原驻地所在区域）
         cand[r["name"]].setdefault(targets[0], (r["code"], r["end"]))
     rows = []
     for name, targets in sorted(cand.items()):
         if len(targets) > 3:  # 指向过多，单独出现时没有区分度
             continue
-        for code, (old, year) in sorted(targets.items()):
-            rows.append((name, code, old, year))
+        latest: dict[str, int] = {}  # 同一城市里先后用过同一个名称的（1983、2013 年的潮安县），以最近一次为准
+        for code, (_, year) in targets.items():
+            latest[code[:4]] = max(year, latest.get(code[:4], 0))
+        rows += [(name, code, old, year) for code, (old, year) in sorted(targets.items()) if year == latest[code[:4]]]
     with open(os.path.join(args.admin_dir, "history_aliases.csv"), "w", encoding="utf-8", newline="") as f:
         f.write(HIST_HEADER)
         w = csv.writer(f)

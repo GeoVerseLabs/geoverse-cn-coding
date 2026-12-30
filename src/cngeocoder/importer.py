@@ -35,6 +35,7 @@ from .dataset import (
     finalize,
     log_change,
     read_index,
+    rekey_memory,
 )
 from .edit import EditError, Forbidden, NotFound, Regions, Writer, _change, _in_scope
 from .store import SCHEMA_VERSION, file_identity
@@ -364,9 +365,11 @@ def _write_set(s: ImportSession, d: dict, rows: Iterator, info: dict, actor: str
     if d["kind"] == "divisions":
         from .sources import divisions
 
+        parser = s.indexer.parser
         s.recode, stats = divisions.update(s.db, [r for _, r in rows], d["name"], info, actor)
         s.reindex = True
         s.load_index()
+        rekey_memory(s.db, parser, s.indexer.parser)
         return stats
     w = s.writer(d["name"], regions=regions, by_boundary=True, known=known)
     for line, r in rows:

@@ -54,13 +54,15 @@ def list_datasets(db: sqlite3.Connection) -> list[dict]:
     out = []
     try:
         registered = db.execute("SELECT name, kind, info, imported_at, actor FROM dataset").fetchall()
-        items = Counter(r[0] for r in db.execute("SELECT dataset FROM dataset_item"))
+        items = dict(db.execute("SELECT i.dataset, COUNT(DISTINCT COALESCE(m.sample, i.key)) FROM dataset_item i "
+                                "LEFT JOIN memory m ON i.kind = 'memory' AND m.key = i.key "
+                                "WHERE i.kind != 'memory' OR m.key IS NOT NULL GROUP BY i.dataset"))
     except sqlite3.OperationalError:  # 旧版本建的数据文件，没有导入过
-        registered, items = [], Counter()
+        registered, items = [], {}
     for name, kind, info, ts, actor in registered:
         counts = rows.pop(name, {})
         info = json.loads(info)
-        n = sum(counts.values()) if kind in ("places", "roads") else items[name] or info.get("rows", 0)
+        n = sum(counts.values()) if kind in ("places", "roads") else items.get(name) or info.get("rows", 0)
         out.append({**info, "name": name, "kind": kind, "origin": info.get("origin", "file"), "rows": n,
                     "counts": counts, "imported_at": ts, "actor": actor})
     out.sort(key=lambda d: -d["imported_at"])
@@ -165,6 +167,19 @@ def edited_memory(db: sqlite3.Connection, parser: AddressParser) -> set[str]:
     for op, target in db.execute("SELECT op, target FROM change_log WHERE op LIKE 'memory.%'"):
         out.update([target] if op == "memory.delete" else parser.parse(target, alternatives=0).memory_keys())
     return out
+
+
+def rekey_memory(db: sqlite3.Connection, old: AddressParser, new: AddressParser) -> int:
+    """区划改名、撤并后，同一个地址的标准写法变了，用旧写法存的确认结果会查不到：补一条新写法的，归属不变。"""
+    rows = []
+    for row in db.execute("SELECT * FROM memory WHERE sample IS NOT NULL"):
+        key = new.parse(row[6], alternatives=0).memory_keys()[-1]
+        if key != row[0] and old.parse(row[6], alternatives=0).memory_keys()[-1] == row[0]:
+            rows.append((key, *row))
+    db.executemany("INSERT OR IGNORE INTO memory VALUES (?,?,?,?,?,?,?)", [(r[0], *r[2:]) for r in rows])
+    db.executemany("INSERT OR IGNORE INTO dataset_item SELECT 'memory', ?, dataset FROM dataset_item "
+                   "WHERE kind = 'memory' AND key = ?", [r[:2] for r in rows])
+    return len(rows)
 
 
 def _drop_items(db: sqlite3.Connection, name: str, parser: AddressParser) -> int:
@@ -372,7 +387,7 @@ class DatasetWriter:
                 out.append(m)
         self.db.executemany("INSERT OR REPLACE INTO memory VALUES (?,?,?,?,?,?,?)", out)
         self._own("memory", [m[0] for m in out])
-        self.count["written"] += len(out)
+        self.count["written"] += len({m[6] for m in out})  # 一个地址存原文和标准写法两条，按地址计数
 
     def add_boundary(self, feature: dict, coordsys: str = "wgs84", simplify: float = 0.0001,
                      line: int | None = None) -> None:
@@ -529,6 +544,8 @@ class Kept:
             if key:
                 owned.append((kind, key, name))
         db.executemany("INSERT OR REPLACE INTO dataset_item VALUES (?,?,?)", owned)
+        if any(kind == "memory" for kind, _, _ in owned):
+            rekey_memory(db, AddressParser(AdminIndex(self.admins(), self.aliases())), indexer.parser)
         db.executemany("INSERT OR REPLACE INTO review_state VALUES (?,?,?,?)",
                        self.db.execute("SELECT id, status, ts, actor FROM review_state").fetchall())
         self.stats["datasets"] = len(self.datasets)

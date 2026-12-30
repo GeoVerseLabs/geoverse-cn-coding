@@ -30,7 +30,7 @@ CODE_LEN = {1: 2, 2: 4, 3: 6, 4: 9}
 PLACEHOLDER_NAMES = {"市辖区", "县", "省直辖县级行政区划", "自治区直辖县级行政区划"}
 MUNICIPALITIES = {"11", "12", "31", "50"}
 # 计划单列市和部分特大城市；省会城市编码都以 01 结尾，单独判断
-MAJOR_CITIES = {"2102", "3302", "3502", "3702", "4403", "3205", "3202", "4406", "4419"}
+MAJOR_CITIES = {"2102", "3302", "3502", "3702", "4403", "3205", "3202", "4406", "4419", "4420"}
 
 ETHNIC_GROUPS = sorted([
     "蒙古", "回", "藏", "维吾尔", "苗", "彝", "壮", "布依", "朝鲜", "满", "侗", "瑶", "白", "土家",
@@ -63,6 +63,7 @@ ZONE_NAME = (r"(?:国家级?|省级|市级|县)?(?:高新技术|高技术|高新
              r"(?:开发区|园区|高新区|经开区|新区|示范区|实验区|试验区|管理区|集中区|集聚区|度假区|保税港?区|加工区|空港区)"
              r"(?:管理委员会|管委会|办事处)?")
 _ZONE_NAME_RE = re.compile(ZONE_NAME)
+_TAIL_WORD_RE = re.compile(r"市(?:场|民|政|府|区|郊|内|立|中心)|县(?:城(?!关)|府|前|委)|区(?:府|委)")  # 与后面的字连成词
 _ROAD_NEXT_RE = re.compile(r"大道|大街|[路街]")  # “开发区大道”“高新区路”是路名
 _ZONE_TITLE_RE = re.compile(r"(?:开发区|园区|新区|集聚区|示范区|实验区)$")
 _ZONE_TAILS = (  # 正式名称的后半段 → 常见的几种写法
@@ -240,6 +241,33 @@ class _PyMatcher:
                     yield i + ln - 1, text[i:i + ln]
 
 
+def _prune(text: str, matches: list[Match]) -> list[Match]:
+    """去掉切短了的写法。matches 按起点升序、同起点长的在前。
+
+    同一处的写法留最长的：“萧山市人民路”不能切成 萧山 + 市人民路，“襄阳县”不能切成 襄阳 + 县（“萧山市场”这类除外）；
+    更长的地名里碰巧包含的另一个县市不算：“密云县”里的“云县”（云南）。
+    """
+    if len(matches) < 2:
+        return matches
+    ends = {m.end for m in matches}
+    whole: dict[int, tuple[int, set[str]]] = {}  # 起点 → 最长写法的终点、指向的编码
+    cover: list[Match] = []
+    out: list[Match] = []
+    for m in matches:
+        end, codes = whole.get(m.start, (0, ()))
+        if m.end < end and (m.code in codes or (m.kind in ("short", "nick") and text[m.end] in "市县区")):
+            continue
+        county = m.level <= LEVEL_DISTRICT and m.kind != "zone"
+        if county and any(c.start < m.start and m.end <= c.end for c in cover):
+            continue
+        if not _TAIL_WORD_RE.match(text, m.end - 1):
+            whole.setdefault(m.start, (m.end, set()))[1].add(m.code)
+        if county and (m.kind not in _CONTIGUOUS_KINDS or m.start == 0 or m.start in ends):
+            cover.append(m)
+        out.append(m)
+    return out
+
+
 class AdminIndex:
     def __init__(self, admins: Iterable[Admin], aliases: Iterable[tuple[str, str] | tuple[str, str, str]] = ()):
         self.by_code: dict[str, Admin] = {}
@@ -415,13 +443,15 @@ class AdminIndex:
             nxt = text[end] if end < n else ""
             # 简称后面紧跟另一个行政区（“深圳南山”）时不受后续字限制
             blocked = nxt in _SHORT_BLOCK_NEXT and end not in starts
+            if nxt == "域" and form[-1] == "区":  # “海南区域中心”不是乌海市海南区
+                continue
             for code, kind in self.forms[form]:
                 if kind in ("short", "nick") and blocked or kind == "zone" and _ROAD_NEXT_RE.match(text, end):
                     continue
                 a = self.by_code[code]
                 out.append(Match(start, end, form, code, a.level, kind))
         out.sort(key=lambda m: (m.start, -m.end))
-        return out
+        return _prune(text, out)
 
     def _prior(self, code: str) -> float:
         p = code[:2]
@@ -437,6 +467,7 @@ class AdminIndex:
         matches = self.find_matches(text)
         hint_codes = self.resolve_hint(hint)
         n = len(matches)
+        lead = [m for m in matches if m.start == 0 and m.level < LEVEL_TOWN and m.kind != "zone"]
         best: list[tuple[float, int]] = [(float("-inf"), -1)] * n
         for i, m in enumerate(matches):
             # 作为链首：简称/推导别名必须在开头；全称允许前面有少量噪声；开发区通名只有 city 参数指明了城市才行
@@ -449,6 +480,10 @@ class AdminIndex:
                 head = m.weight if m.start == 0 else float("-inf")
             else:
                 head = m.weight - min(0.6, 0.04 * m.start)
+                # 开头已经写明县市，后面的乡镇却不属于它：多半是全国重名的（密云县“城关镇”），不能单凭它定位到外省
+                before = [h for h in lead if h.end <= m.start] if m.level == LEVEL_TOWN else ()
+                if before and not any(m.code.startswith(h.code) for h in before):
+                    head -= 0.6
             cand = (head, -1)
             for j in range(i):
                 pj = matches[j]
@@ -488,8 +523,12 @@ class AdminIndex:
             ch = self.chain_for(hint_codes[0], score=0.5)
             return [ch]
 
-        # 同分时更细的层级优先、编码短（上级）的排后面
-        chains.sort(key=lambda c: (c.score, max(c.levels) if c.levels else 0, c.end), reverse=True)
+        # 同分时更细的层级优先；简称相同的（“南昌”是南昌市还是南昌县）取级别高的，它的范围通常也包含了另一个
+        def rank(c: AdminChain) -> tuple:
+            level = c.matched[-1].level
+            return c.score, -level if c.matched[-1].kind in ("short", "nick") else level, c.end
+
+        chains.sort(key=rank, reverse=True)
         out: list[AdminChain] = []
         seen: set[str] = set()
         for c in chains:
