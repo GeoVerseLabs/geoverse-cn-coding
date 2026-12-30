@@ -117,7 +117,8 @@ class Engine:
         parser = AddressParser(admin, road_lexicon=store.road_names())
         old = getattr(self, "_data", None)
         geocoder = Geocoder(store, admin, parser, fallback=old.geocoder.fallback if old else self.fallback,
-                            cache_size=s.cache_size, min_confidence=s.min_confidence, review_log=s.review_log)
+                            cache_size=s.cache_size, min_confidence=s.min_confidence, review_log=s.review_log,
+                            boundaries=boundaries)
         reverse = ReverseGeocoder(store, admin, boundaries, cache_size=s.cache_size)
         meta = store.meta()
         data = _Loaded(store, admin, parser, boundaries, geocoder, reverse, PlaceIndexer(admin, boundaries),

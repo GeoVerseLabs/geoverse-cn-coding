@@ -49,11 +49,54 @@ _SUFFIXES = {
 # 简称后面紧跟这些字时，多半是路名/地名的一部分（“中山路”“朝阳北路”“玄武湖”），不当行政区
 _SHORT_BLOCK_NEXT = set("路街道巷弄胡同桥门里村屯港湾园苑庭府居楼厦店场站口坊寺庙塔湖江河东西南北大")
 
-# alias：人工维护的别名；hist：由历史区划变更自动生成的旧名；nick：城市口语别称（魔都、羊城）
-KIND_WEIGHT = {"full": 1.0, "alias": 0.9, "hist": 0.7, "short": 0.75, "nick": 0.75, "gen": 0.6}
+# alias：人工维护的别名；hist：由历史区划变更自动生成的旧名；nick：城市口语别称（魔都、羊城）；
+# zone：开发区的通名（高新区、经济开发区），全国到处都有，必须紧跟在所属城市、区县后面才算
+KIND_WEIGHT = {"full": 1.0, "alias": 0.9, "hist": 0.7, "short": 0.75, "nick": 0.75, "gen": 0.6, "zone": 0.9}
 # 这些写法只在地址开头或紧跟其他行政区时才算行政区，且后面紧跟路名用字时不算
-_CONTIGUOUS_KINDS = ("short", "nick", "gen")
+_CONTIGUOUS_KINDS = ("short", "nick", "gen", "zone")
 _CORRECT_SUFFIXES = ("自治县", "自治州", "新区", "区", "县", "市", "旗", "州", "盟")
+
+
+# 只由类别词组成的开发区名称，没有专名：“高新区”“经济技术开发区”“临港工业园区管委会”
+ZONE_NAME = (r"(?:国家级?|省级|市级|县)?(?:高新技术|高技术|高新|新技术|经济|技术|工业|产业|农业|科技|化工|物流|综合|现代|临港|临空|空港|城乡|"
+             r"一体化|城市|旅游|生态|出口|加工|保税|合作|示范|创新|集中|商务)*"
+             r"(?:开发区|园区|高新区|经开区|新区|示范区|实验区|试验区|管理区|集中区|集聚区|度假区|保税港?区|加工区|空港区)"
+             r"(?:管理委员会|管委会|办事处)?")
+_ZONE_NAME_RE = re.compile(ZONE_NAME)
+_ZONE_TAILS = (  # 正式名称的后半段 → 常见的几种写法
+    (re.compile(r"(?:高新技术产业|高新技术|高技术产业|火炬高技术产业)(?:开发区|园区)$"),
+     ("高新技术产业开发区", "高新技术开发区", "高新开发区", "高新区")),
+    (re.compile(r"经济(?:技术)?开发区$"), ("经济技术开发区", "经济开发区", "经开区", "开发区")),
+    (re.compile(r"工业园区$"), ("工业园区", "园区")),
+    (re.compile(r"经济综合实验区$"), ("经济综合实验区", "实验区", "区")),
+    (re.compile(r"城乡一体化示范区$"), ("城乡一体化示范区", "示范区")),
+)
+
+
+def is_zone(code: str | None) -> bool:
+    """统计局单列的开发区、管理区（苏州工业园区 320576），县级编码的第 5 位是 7。它们不是正式的行政区，
+    范围与周围的区重叠，多数数据按正式的区编码，所以不能当作普通区县来过滤数据。"""
+    return code is not None and len(code) >= 6 and code[4] == "7"
+
+
+def zone_names(name: str, uppers: Iterable[str]) -> list[str]:
+    """开发区跟在城市名后面时的写法：郑州高新技术产业开发区 → 高新技术产业开发区、高新区……；
+    长春净月高新技术产业开发区 → 净月高新区、净月开发区……。uppers 是所属省、市的名称和简称。"""
+    core = name
+    for _ in range(2):  # “河北唐山海港经济开发区”带了省和市
+        pre = max((u for u in uppers if core.startswith(u) and len(core) - len(u) >= 3), key=len, default=None)
+        if pre is None:
+            break
+        core = core[len(pre):]
+    out = [core]
+    for rx, tails in _ZONE_TAILS:
+        m = rx.search(core)
+        if m:
+            head = core[: m.start()]
+            out += [head + t for t in tails]
+            if head and tails[0].startswith("高新"):
+                out.append(head + "开发区")
+    return [n for n in dict.fromkeys(out) if n != name and len(n) >= 2]
 
 
 @dataclass(slots=True)
@@ -80,6 +123,8 @@ def native_code(code: str | int) -> str:
     c = str(code).strip()
     if not c.isdigit():
         raise ValueError(f"非法区划编码: {code}")
+    if len(c) == 9 and c.startswith("156"):  # 156（中国的国家代码）+ 6 位编码，天地图的行政区划数据这样写
+        c = c[3:]
     if len(c) > 6 and c[6:9].strip("0"):
         return c[:9]
     c = c[:6].ljust(6, "0")
@@ -208,6 +253,9 @@ class AdminIndex:
         for a in self.by_code.values():
             if a.virtual:
                 continue
+            if a.level == LEVEL_TOWN and _ZONE_NAME_RE.fullmatch(a.name):
+                forms[a.name].append((a.code, "zone"))
+                continue
             forms[a.name].append((a.code, "full"))
             full_names.add(a.name)
         for a in self.by_code.values():
@@ -215,6 +263,10 @@ class AdminIndex:
                 continue
             for s in short_names(a.name, a.level):
                 forms[s].append((a.code, "short"))
+            if a.level == LEVEL_DISTRICT and is_zone(a.code):
+                above = [u for u in (self.by_code.get(a.code[:2]), self.by_code.get(a.code[:4])) if u is not None]
+                for s in zone_names(a.name, [n for u in above for n in (u.name, *short_names(u.name, u.level))]):
+                    forms[s].append((a.code, "zone"))
             # 县改区、县级市改区之后旧称仍然常见：密云县 → 密云区
             if a.level == LEVEL_DISTRICT and a.name.endswith("区") and not a.name.endswith("新区"):
                 stem = a.name[:-1]
@@ -227,7 +279,8 @@ class AdminIndex:
             alias, code = item[0], item[1]
             kind = item[2] if len(item) > 2 and item[2] in KIND_WEIGHT else "alias"
             c = native_code(code)
-            if c in self.by_code and alias and alias not in full_names:
+            # 旧名允许和别处现行的全称相同（重庆原江北区 / 宁波江北区）：权重较低，写了上级时由上级区分
+            if c in self.by_code and alias and (kind == "hist" or alias not in full_names):
                 forms[alias].append((c, kind))
         # 同一个 form 下同一 code 只保留权重最高的一种
         self.forms: dict[str, list[tuple[str, str]]] = {}
@@ -375,8 +428,11 @@ class AdminIndex:
         n = len(matches)
         best: list[tuple[float, int]] = [(float("-inf"), -1)] * n
         for i, m in enumerate(matches):
-            # 作为链首：简称/推导别名必须在开头；全称允许前面有少量噪声
-            if m.kind in _CONTIGUOUS_KINDS:
+            # 作为链首：简称/推导别名必须在开头；全称允许前面有少量噪声；开发区通名只有 city 参数指明了城市才行
+            if m.kind == "zone":
+                given = m.start == 0 and any(m.code.startswith(h) for h in hint_codes)
+                head = m.weight if given else float("-inf")
+            elif m.kind in _CONTIGUOUS_KINDS:
                 head = m.weight if m.start == 0 else float("-inf")
             else:
                 head = m.weight - min(0.6, 0.04 * m.start)

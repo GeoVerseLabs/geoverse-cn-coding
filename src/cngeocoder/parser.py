@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .admin import LEVEL_CITY, LEVEL_DISTRICT, LEVEL_PROVINCE, LEVEL_TOWN, Admin, AdminChain, AdminIndex
+from .admin import LEVEL_CITY, LEVEL_DISTRICT, LEVEL_PROVINCE, LEVEL_TOWN, ZONE_NAME, Admin, AdminChain, AdminIndex
 from .normalize import normalize_ex, normalize_numbers
 
 _CJK = "一-龥"
@@ -23,15 +23,20 @@ _COMMUNITY_RE = re.compile(
     rf"(?:\d+组)?)(?!大街|大道|路|街|道|巷|口|里|桥|小学|中学|站)"
 )
 _ROAD_SUFFIX = "大道|大街|公路|胡同|路|街|巷|道"
+_ROAD_END = rf"(?:大道[东西南北中](?=$|\d|与|和|交)|{_ROAD_SUFFIX})"  # 广州大道中、苏州大道西
 _ROAD_RE = re.compile(
-    rf"(?P<road>[{_CJK}A-Z0-9]{{1,18}}?(?:{_ROAD_SUFFIX})(?:[东西南北中]段|\d+段)?(?:辅路)?)"
+    rf"(?P<road>[{_CJK}A-Z0-9]{{1,18}}?{_ROAD_END}(?:[东西南北中]段|\d+段)?(?:辅路)?)"
     rf"(?![道口里坊村桥心馆])"
 )
+# 开头的开发区通名（西安高新区科技路、江阴市高新区长山大道）：不是行政区，也不属于后面的路名；“开发区大道”是路名
+_ZONE_HEAD_RE = re.compile(rf"^{ZONE_NAME}(?=.{{2}})(?![东西南北中一二三四五六七八九十\d]{{0,2}}(?:{_ROAD_SUFFIX})|街道|地区)")
 # 路名里如果夹着这些词，说明前面是 POI/片区，路名从它后面开始
-_POI_CUT_RE = re.compile(r"(小区|大厦|广场|中心|花园|家园|公寓|大楼|商场|医院|学校|大学|学院|公园|酒店|宾馆|园区|期|号院|号楼|栋|座|园)")
+_POI_CUT_RE = re.compile(r"(小区|开发区|高新区|经开区|保税区|大厦|广场|中心|花园|家园|公寓|大楼|商场|医院|学校|大学|学院|公园|酒店|宾馆|园区|期|号院|号楼|栋|座|园)")
+# 没有专名的路名（一街、东二路）：可能只是别的路名的后半截，不能据此切开“金融一街”
+_BARE_ROAD_RE = re.compile(rf"[东西南北中上下前后一二三四五六七八九十\d]+(?:{_ROAD_SUFFIX})")
 _NO_RE = re.compile(r"^(?:(?P<lane>\d+)弄)?(?:(?P<no>[甲乙丙丁]?\d+(?:-\d+)?)(?P<nosuf>号院|号(?!楼|馆|房)))?")
 _BARE_NO_RE = re.compile(r"^(?P<no>\d+)$")
-_CROSS_RE = re.compile(rf"^(?:与|和|交)(?P<road2>[{_CJK}A-Z0-9]{{1,12}}?(?:{_ROAD_SUFFIX}))(?:交叉路口|交叉口|交汇处|交口|路口)?")
+_CROSS_RE = re.compile(rf"^(?:与|和|交)(?P<road2>[{_CJK}A-Z0-9]{{1,12}}?{_ROAD_END})(?:交叉路口|交叉口|交汇处|交口|路口)?")
 _DASH_TAIL_RE = re.compile(r"(?P<b>\d+)-(?P<u>\d+)-(?P<r>\d+)(?:室|号)?$")
 _DASH2_TAIL_RE = re.compile(r"(?P<b>\d+)-(?P<r>\d{3,})(?:室|号)?$")
 _TAIL_RE = re.compile(
@@ -60,6 +65,7 @@ class ParsedAddress:
     raw: str
     normalized: str
     chain: AdminChain | None = None
+    zone: str | None = None  # 没有对应编码的开发区通名（西安“高新区”），不参与检索
     town_name: str | None = None
     town_code: str | None = None
     community: str | None = None
@@ -276,6 +282,20 @@ class AddressParser:
                 p.chain.score -= sum(0.25 if c["weak"] else 0.1 for c in corrections)
         return main
 
+    def parse_as_name(self, p: ParsedAddress, city: str | None = None) -> ParsedAddress | None:
+        """名称开头恰好是某地的简称（“玉龙公园”，云南有玉龙县）：把它也当作名称的一部分重新解析。
+
+        行政区写了全称、写了上下两级（深圳南山…），或者剩余部分不是地点名称的，不会是这种情况，返回 None。
+        """
+        ch = p.chain
+        if ch is None or not p.poi or p.road or len(ch.matched) != 1 or ch.start or ch.matched[0].kind == "full":
+            return None
+        hint = self.admin.resolve_hint(city)
+        q = self._parse_detail(p.raw, p.normalized, self.admin.chain_for(hint[0], score=0.5) if hint else None,
+                               p.normalized)
+        q.corrections, q.traditional, q.removed = p.corrections, p.traditional, p.removed
+        return q if q.poi else None
+
     # ----------------------------------------------------------------- 内部
     def _from_chain(self, raw: str, norm: str, chain: AdminChain) -> ParsedAddress:
         if chain.matched:
@@ -310,7 +330,7 @@ class AddressParser:
         start, road = m.start("road"), m.group("road")
         if self.road_lexicon:
             for i in range(len(road) - 1):
-                if road[i:] in self.road_lexicon:
+                if road[i:] in self.road_lexicon and (i == 0 or not _BARE_ROAD_RE.fullmatch(road[i:])):
                     return start + i, road[i:]
         cut = 0
         for pm in _POI_CUT_RE.finditer(road):
@@ -328,6 +348,11 @@ class AddressParser:
         p.detail = s
 
         s = self._parse_relation(p, s)
+        m = _ZONE_HEAD_RE.match(s)
+        if m:
+            p.zone = m.group()
+            p.extra.append(p.zone)
+            s = s[m.end():]
 
         # 1. 乡镇街道（若行政区链里已有则跳过）
         m = _TOWN_RE.match(s)

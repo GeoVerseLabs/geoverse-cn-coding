@@ -29,11 +29,12 @@ import shapely
 from shapely.geometry import mapping, shape
 
 from . import coords
-from .admin import native_code
+from .admin import AdminIndex, is_zone, native_code
 from .build import PlaceIndexer, _transform_geom
 from .geo import haversine
 
 if TYPE_CHECKING:
+    from .boundary import BoundaryIndex
     from .engine import Engine
 
 log = logging.getLogger(__name__)
@@ -337,9 +338,7 @@ class DataManager:
         return out
 
     def region_name(self, code: str | None) -> str | None:
-        if not code:
-            return None
-        return " ".join(a.name for _, a in sorted(self.engine.admin.lineage(code).items()))
+        return region_name(self.engine.admin, code)
 
     def search_regions(self, q: str, limit: int = 20) -> list[dict]:
         """按名称片段或编码前缀查行政区，给编辑表单选择 adcode 用。"""
@@ -480,29 +479,13 @@ class DataManager:
         if not self.editable:
             raise ReadOnly("数据文件为只读模式：设置 GEOCODER_EDITABLE=1 并确保数据文件可写后重启服务")
 
-    # 区划编码与坐标的粗校验：距该级行政区中心超过这个距离（米）时给出提示
-    _WARN_DISTANCE = {2: 1_500_000, 4: 300_000, 6: 80_000}
-
     def check(self, view: dict) -> list[str]:
         """要素的行政区与坐标是否明显矛盾（选错同名区划、经纬度写反、坐标系弄错等）。只提示，不拦截。"""
         code, loc = view.get("adcode"), view.get("location") or {}
         if not code or loc.get("lng") is None:
             return []
-        lng, lat = loc["lng"], loc["lat"]
-        out = []
-        b = self.engine.boundaries
-        pip = b.locate(lng, lat) if b else None
-        if pip and not (code.startswith(pip) or pip.startswith(code)):
-            out.append(f"坐标落在 {self.region_name(pip)}（{pip}），与区划编码 {code}（{self.region_name(code)}）不一致")
-        else:
-            key = code[:6] if len(code) >= 6 else code
-            a = self.engine.admin.by_code.get(key)
-            limit = self._WARN_DISTANCE.get(len(key))
-            if a is not None and a.lng is not None and limit:
-                d = haversine(lng, lat, a.lng, a.lat)
-                if d > limit:
-                    out.append(f"坐标距 {self.region_name(key)} 中心 {d / 1000:.0f} 公里，请确认区划编码、坐标和坐标系")
-        return out
+        w = region_conflict(self.engine.admin, self.engine.boundaries, code, loc["lng"], loc["lat"])
+        return [w] if w else []
 
     def _with_warnings(self, rec: dict) -> dict:
         v = self.view(rec)
@@ -600,6 +583,31 @@ class DataManager:
 
 
 # ---------------------------------------------------------------------- 工具函数
+def region_name(index: AdminIndex, code: str | None) -> str | None:
+    return " ".join(a.name for _, a in sorted(index.lineage(code).items())) if code else None
+
+
+# 区划编码与坐标的粗校验：距该级行政区中心超过这个距离（米）时给出提示
+_WARN_DISTANCE = {2: 1_500_000, 4: 300_000, 6: 80_000}
+_MARGIN = 0.01  # 离边界约 1 公里以内的不提示：界线两侧的地点、桥梁常有出入（度）
+
+
+def region_conflict(index: AdminIndex, boundaries: BoundaryIndex | None, code: str, lng: float, lat: float) -> str | None:
+    """行政区与坐标（WGS84）明显矛盾时返回说明。有边界时按边界判断，否则看离行政区中心有多远。"""
+    pip = boundaries.locate(lng, lat) if boundaries else None
+    if pip and not (code.startswith(pip) or pip.startswith(code)):
+        off = boundaries.distance(code, lng, lat)
+        if (off is None and not is_zone(code)) or (off is not None and off > _MARGIN):
+            return f"坐标落在 {region_name(index, pip)}（{pip}），与区划编码 {code}（{region_name(index, code)}）不一致"
+    key = code[:6]
+    a, limit = index.by_code.get(key), _WARN_DISTANCE.get(len(key))
+    if a is not None and a.lng is not None and limit:
+        d = haversine(lng, lat, a.lng, a.lat)
+        if d > limit:
+            return f"坐标距 {region_name(index, key)} 中心 {d / 1000:.0f} 公里，请确认区划编码、坐标和坐标系"
+    return None
+
+
 def _check_lnglat(lng, lat) -> tuple[float, float]:
     try:
         lng, lat = float(lng), float(lat)

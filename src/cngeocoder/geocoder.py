@@ -9,7 +9,8 @@
   数据别名、建库生成的简称），按序省略的写法（腾讯大厦 → 腾讯滨海大厦）也能匹配；
 - “X 对面的 Y”先定位 X，再在 X 周边 2 km 找 Y；“往东 500 米”按方位距离位移；
 - 名称只对上一部分（深圳湾一号 / 深圳湾）时结果照给，但限制在“需确认”，开头就不同的视为另一个地方；
-- 同名 POI 分布在多地且没有区县或位置上下文时，降低置信度并返回备选；
+- 同名的地点、道路、门牌、交叉口分布在多处，又没有写明区县或位置时，降低置信度并返回备选；
+- 开发区（苏州工业园区）与正式区县重叠，数据多按正式区县编码，所以在整个城市里找，再看是否落在开发区范围内；
 - 每个结果带 signals，说明置信度从哪里来（纠错、繁体、去掉的口语、相似度、备选数）。
 """
 
@@ -24,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import shapely
-from shapely.ops import nearest_points, unary_union
+from shapely import STRtree
 
 from .admin import (
     LEVEL_CITY,
@@ -33,9 +34,11 @@ from .admin import (
     LEVEL_TOWN,
     AdminChain,
     AdminIndex,
+    is_zone,
     native_code,
     short_names,
 )
+from .boundary import BoundaryIndex
 from .cache import LRUCache
 from .colloquial import is_generic
 from .geo import destination, haversine
@@ -61,6 +64,12 @@ _GATE_NAME_RE = re.compile(r"(?!厦门|澳门|江门|荆门|海门|天门)[\u4e0
 _TOWN_SUFFIX = re.compile(r"(?:街道办事处|地区办事处|街道|地区|镇|乡)$")
 _CN_NUM = re.compile(r"[一二三四五六七八九十]")
 _CONTEXT_RADIUS = 2000  # 名称前多写的片区名（车公庙天安数码城），附近这么远以内确有同名地点才算印证（米）
+_SAME_PLACE = 2000  # 同名结果相距这么远以上，视为不同的地方（米）
+_ZONE_MARGIN = 0.02  # 开发区边界画得不准，外扩约 2 公里（度）
+# 互为备选的精度：同名的地点、同名同号的门牌、同名的道路、同名道路的交叉口
+_RIVALS = {"poi": ("poi", "door", "community"), "community": ("poi", "door", "community"),
+           "door": ("door", "interpolated", "poi"), "interpolated": ("door", "interpolated"),
+           "intersection": ("intersection",), "road": ("road",)}
 # 方位关系对置信度的影响与大致范围（米）
 _RELATION_EFFECT = {"near": (0.92, 300), "opposite": (0.92, 100), "at": (1.0, 0)}
 
@@ -82,6 +91,25 @@ def query_variants(*texts: str) -> list[tuple[str, float]]:
     return list(out.items())
 
 
+def _connected(geoms: list, gap: float = 0.01) -> list[list[int]]:
+    """相距 gap 度（约 1 公里）以内的归为一组，返回各组的下标。"""
+    root = list(range(len(geoms)))
+
+    def find(i: int) -> int:
+        while root[i] != i:
+            root[i] = root[root[i]]
+            i = root[i]
+        return i
+
+    if len(geoms) > 1:
+        for i, j in STRtree(geoms).query(geoms, predicate="dwithin", distance=gap).T:
+            root[find(int(i))] = find(int(j))
+    groups: dict[int, list[int]] = {}
+    for i in range(len(geoms)):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
 def _no_core(no: str | None) -> str | None:
     return _NO_CORE.sub("", no) if no else None
 
@@ -101,8 +129,9 @@ class Candidate:
 
 class Geocoder:
     def __init__(self, store: Store, admin: AdminIndex, parser: AddressParser, fallback=None,
-                 cache_size: int = 20000, min_confidence: float = 0.6, review_log: str | None = None):
-        self.store, self.admin, self.parser = store, admin, parser
+                 cache_size: int = 20000, min_confidence: float = 0.6, review_log: str | None = None,
+                 boundaries: BoundaryIndex | None = None):
+        self.store, self.admin, self.parser, self.boundaries = store, admin, parser, boundaries
         self.fallback = fallback
         self.min_confidence = min_confidence
         self.cache = LRUCache(cache_size)
@@ -130,10 +159,20 @@ class Geocoder:
         mem = self._memory(parsed)
         if mem is not None:
             cands.append(mem)
+        own = 0.2  # 首选解释的行政区中心点得分
         for i, p in enumerate(interps):
             for c in self._candidates(p, focus):
-                if i > 0:
-                    c.score -= 0.05  # 非首选解释略降权，只有数据明显更匹配时才翻盘
+                center = c.precision in _ADMIN_PRECISION.values() and c.place is None
+                if i == 0:
+                    own = c.score if center else own
+                else:
+                    # 非首选解释略降权，只有数据明显更匹配时才翻盘；只有行政区中心点的不能翻盘
+                    c.score = (min(c.score, own) if center else c.score) - 0.05
+                cands.append(c)
+        if not any(PRECISION_RANK[c.precision] <= PRECISION_RANK["community"] for c in cands):
+            name = self.parser.parse_as_name(parsed, city)
+            for c in self._poi(name, name.poi, name.region_code, focus) if name else []:
+                c.score -= 0.05
                 cands.append(c)
         # 精确候选都没有时，才做代价更高的模糊路名检索
         if not any(PRECISION_RANK[c.precision] <= PRECISION_RANK["road"] for c in cands):
@@ -169,28 +208,55 @@ class Geocoder:
     # -------------------------------------------------------------- 候选生成
     def _candidates(self, p: ParsedAddress, focus) -> list[Candidate]:
         out: list[Candidate] = []
-        region = p.region_code
+        zone = p.region_code if is_zone(p.region_code) else None
+        region = zone[:4] if zone else p.region_code
         if p.road and p.cross_road:
-            out.extend(self._intersection(p, region))
+            out.extend(self._intersection(p, region, focus))
         if p.road and p.road_no_num is not None:
-            out.extend(self._door(p, region))
+            out.extend(self._door(p, region, focus))
         if p.poi:
             out.extend(self._poi(p, p.poi, region, focus))
         if p.road:
-            out.extend(self._road(p, region))
+            out.extend(self._road(p, region, focus))
         if not p.poi and not p.road and p.community:
             out.extend(self._poi(p, p.community, region, focus, precision="community", base=0.75))
         if not p.poi and not p.road and not p.community and p.town_name and p.town is None:
             out.extend(self._poi(p, p.town_name, region, focus, precision="town", base=0.6))
+        if zone:
+            out = [c for c in out if self._in_zone(zone, c)]
         adm = self._admin_centroid(p)
         if adm is not None:
             out.append(adm)
         return out
 
-    def _door(self, p: ParsedAddress, region: str | None) -> list[Candidate]:
-        rows = [r for r in self.store.by_road(p.road, region) if r.road_no_num is not None]
-        if not rows:
-            return []
+    def _in_zone(self, zone: str, c: Candidate) -> bool:
+        """候选是否在开发区里。没有开发区的边界时无法判断，留给后面按同名歧义处理。"""
+        if c.place is not None and (c.place.adcode or "").startswith(zone):
+            c.score += 0.02
+            return True
+        off = self.boundaries.distance(zone, c.lng, c.lat) if self.boundaries else None
+        return off is None or off <= _ZONE_MARGIN
+
+    @staticmethod
+    def _focus_bonus(focus, lng: float, lat: float) -> float:
+        return 0.08 * math.exp(-haversine(focus[0], focus[1], lng, lat) / 20000) if focus is not None else 0.0
+
+    def _door(self, p: ParsedAddress, region: str | None, focus) -> list[Candidate]:
+        """门牌。同名道路可能在好几个区县（各地都有的“人民路 100 号”），每个区县各算一个候选。"""
+        rows: dict[str | None, list[Place]] = {}
+        for r in self.store.by_road(p.road, region):
+            if r.road_no_num is not None:
+                rows.setdefault(r.district_code, []).append(r)
+        out = [c for g in rows.values() for c in self._door_among(p, g)]
+        if not out and len(rows) > 1:  # 目标两侧的门牌分属相邻的两个区县
+            out = self._door_among(p, [r for g in rows.values() for r in g])
+        # 还写了地点名称的（人民路 100 号常熟药房），以名称对得上的那个区县为准
+        named = [c for c in out if p.poi and c.place and any(name_similarity(p.poi, n) >= 0.5 for n in c.place.names)]
+        for c in out:
+            c.score += self._focus_bonus(focus, c.lng, c.lat) - (0.1 if named and c not in named else 0)
+        return out
+
+    def _door_among(self, p: ParsedAddress, rows: list[Place]) -> list[Candidate]:
         target, core = p.road_no_num, _no_core(p.road_no)
         exact = [r for r in rows if _no_core(r.road_no) == core]
         if exact:
@@ -215,11 +281,11 @@ class Geocoder:
             lat = lower.lat + (upper.lat - lower.lat) * t
             score = 0.86 - 0.1 * min(1.0, span / 100)
             return [Candidate(lng, lat, "interpolated", score, p, None,
-                              detail={"between": [lower.road_no, upper.road_no]})]
+                              detail={"between": [lower.road_no, upper.road_no], "adcode": lower.adcode})]
         near = lower or upper
         if near is not None and abs(near.road_no_num - target) <= 10:
             return [Candidate(near.lng, near.lat, "interpolated", 0.7, p, None,
-                              detail={"nearest": near.road_no})]
+                              detail={"nearest": near.road_no, "adcode": near.adcode})]
         return []
 
     def _poi(self, p: ParsedAddress, text: str, region: str | None, focus, precision: str = "poi",
@@ -250,10 +316,7 @@ class Geocoder:
                 score += 0.05
                 if p.road_no and _no_core(r.road_no) == _no_core(p.road_no):
                     score += 0.08
-            score += self._town_bonus(p, r) + min(0.03, max(r.weight, 0) * 0.003)
-            if focus is not None:
-                d = haversine(focus[0], focus[1], r.lng, r.lat)
-                score += 0.08 * math.exp(-d / 20000)
+            score += self._town_bonus(p, r) + min(0.03, max(r.weight, 0) * 0.003) + self._focus_bonus(focus, r.lng, r.lat)
             out.append(Candidate(r.lng, r.lat, precision, score, p, r,
                                  detail={"similarity": round(sim, 3), "matched_by": how}, partial=partial))
         return out
@@ -283,6 +346,7 @@ class Geocoder:
         """
         qvars = query_variants(*texts)
         given = tuple(x for x in (p.road, p.community, p.town_name) if x)
+        zone = (p.zone,) if p.zone else ()
         by_region: dict[str | None, list[tuple[str, float]]] = {}
 
         def queries(code: str | None, regions: tuple[str, ...]) -> list[tuple[str, float]]:
@@ -312,37 +376,42 @@ class Geocoder:
                         best, how, q, n = s, kind if text in texts else kind + "+sublocation", text, name
             if best < 0.5 or q.upper() == n.upper():
                 return best, how, None
-            same = name_agreement(q, n, regions)
+            same = name_agreement(q, n, zone + regions)
             if same == DIFFERENT:
                 best *= 0.6
             return best, how, None if same == SAME else q[: max(q.upper().find(n.upper()), 0)]
 
         return match
 
-    def _intersection(self, p: ParsedAddress, region: str | None) -> list[Candidate]:
-        """“A 路与 B 路交叉口”：两条道路几何求交；没有相交但相距 150 m 内时取最近点中点。"""
-        segs1 = [s for s in self.store.roads_named(p.road, region) if s.geom]
-        segs2 = [s for s in self.store.roads_named(p.cross_road, region) if s.geom]
-        if not segs1 or not segs2:
+    def _intersection(self, p: ParsedAddress, region: str | None, focus) -> list[Candidate]:
+        """“A 路与 B 路交叉口”：两条道路几何求交；没有相交但相距 150 m 内时取最近点中点。
+
+        没写城市时各地都可能有同名的两条路，相距较远的交点各算一个候选。
+        """
+        a = [r for r in self.store.roads_named(p.road, region) if r.geom]
+        b = [r for r in self.store.roads_named(p.cross_road, region) if r.geom]
+        if not a or not b:
             return []
-        # 同名道路可能在多个区县，按区县分组求交
-        for d in dict.fromkeys(s.district_code for s in segs1):
-            g1 = unary_union([shapely.from_wkb(s.geom) for s in segs1 if s.district_code == d])
-            others = [s for s in segs2 if s.district_code == d] or segs2
-            g2 = unary_union([shapely.from_wkb(s.geom) for s in others])
-            inter = g1.intersection(g2)
-            if not inter.is_empty:
-                x, y = shapely.get_coordinates(inter)[0]
-                ref = next(s for s in segs1 if s.district_code == d)
-                return [Candidate(float(x), float(y), "intersection", 0.95, p, ref,
-                                  detail={"roads": [p.road, p.cross_road]})]
-            a, b = nearest_points(g1, g2)
-            gap = haversine(a.x, a.y, b.x, b.y)
-            if gap <= 150:
-                ref = next(s for s in segs1 if s.district_code == d)
-                return [Candidate((a.x + b.x) / 2, (a.y + b.y) / 2, "intersection", 0.85, p, ref,
-                                  detail={"roads": [p.road, p.cross_road], "gap_m": round(gap, 1)})]
-        return []
+        ga, gb = (shapely.from_wkb([r.geom for r in rows]) for rows in (a, b))
+        tree = STRtree(gb)
+        found = []  # (坐标, 间隙, 道路 A 的要素)
+        for i, j in tree.query(ga, predicate="intersects").T:
+            x, y = shapely.get_coordinates(shapely.intersection(ga[i], gb[j]))[0]
+            found.append((float(x), float(y), 0.0, a[i]))
+        if not found:
+            for i, j in tree.query(ga, predicate="dwithin", distance=0.002).T:
+                (x1, y1), (x2, y2) = shapely.get_coordinates(shapely.shortest_line(ga[i], gb[j]))
+                gap = haversine(x1, y1, x2, y2)
+                if gap <= 150:
+                    found.append((float(x1 + x2) / 2, float(y1 + y2) / 2, gap, a[i]))
+        out: list[Candidate] = []
+        for x, y, gap, road in sorted(found, key=lambda f: f[2]):
+            if any(haversine(x, y, c.lng, c.lat) <= _SAME_PLACE for c in out):
+                continue
+            detail = {"roads": [p.road, p.cross_road], **({"gap_m": round(gap, 1)} if gap else {})}
+            score = (0.85 if gap else 0.95) + self._town_bonus(p, road) + self._focus_bonus(focus, x, y)
+            out.append(Candidate(x, y, "intersection", score, p, road, detail=detail))
+        return out
 
     def _near_target(self, p: ParsedAddress, anchors: list[Candidate]) -> list[Candidate]:
         """“X 对面的 Y”：以 X 的最佳候选为参照，在 2 km 内找名称匹配 Y 的 POI，越近越优先。"""
@@ -385,30 +454,46 @@ class Geocoder:
                          detail={"confirmations": n, "spread_m": spread, "adcode": adcode, "key": key})
 
     def _competitors(self, cands: list[Candidate], p: ParsedAddress, focus) -> list[Candidate]:
-        """分数接近、相距 2 km 以上的其他 POI：没有区县或位置上下文时视为同名歧义。"""
-        if not cands or cands[0].place is None or cands[0].source != "local":
-            return []
-        if p.district is not None or focus is not None:
+        """分数接近、相距 2 km 以上的其他同类结果：无法判断是哪一个，视为同名歧义。
+
+        给了位置（focus）就按远近选，不算歧义；写了区县的，只有名称、道路、门牌同样匹配的才算。
+        """
+        if not cands or cands[0].source != "local" or focus is not None:
             return []
         best = cands[0]
+        zone = p.region_code if is_zone(p.region_code) else None
+        known = p.district is not None and not (zone and self._zone_unknown(zone))
         out = []
         for c in cands[1:]:
-            if c.score < best.score - 0.06:
+            if c.score < best.score - (0.015 if known else 0.06):
                 break
-            if c.place is None or c.precision not in ("poi", "door", "community"):
+            if c.precision not in _RIVALS.get(best.precision, ()) or c.source != "local":
                 continue
-            if haversine(best.lng, best.lat, c.lng, c.lat) > 2000:
+            if c.partial is not None and best.detail.get("similarity", 1.0) >= 1.0:
+                continue  # 名称完全一致的不受只对上一部分的影响；本身也只是相似时，别的相似名称同样可能
+            if p.road and best.place is not None and best.place.road == p.road and \
+                    (c.place is None or c.place.road != p.road):
+                continue  # 地址里写了路名，只有最佳结果在这条路上
+            if haversine(best.lng, best.lat, c.lng, c.lat) > _SAME_PLACE:
                 out.append(c)
         return out[:3]
 
-    def _road(self, p: ParsedAddress, region: str | None) -> list[Candidate]:
-        segs = self.store.roads_named(p.road, region)
-        if segs:
-            # 多段道路取最靠近整体中心的一段的中点
-            clng = sum(s.lng for s in segs) / len(segs)
-            clat = sum(s.lat for s in segs) / len(segs)
-            s = min(segs, key=lambda s: haversine(clng, clat, s.lng, s.lat))
-            return [Candidate(s.lng, s.lat, "road", 0.66 + self._town_bonus(p, s), p, s)]
+    def _zone_unknown(self, zone: str) -> bool:
+        return self.boundaries is None or self.boundaries.distance(zone, 0, 0) is None
+
+    def _road(self, p: ParsedAddress, region: str | None, focus) -> list[Candidate]:
+        """道路取中间位置。同名道路不相连、又隔得远的，各算一个候选，长的在前。"""
+        roads = self.store.roads_named(p.road, region)
+        if roads:
+            geoms = [shapely.from_wkb(r.geom) if r.geom else shapely.Point(r.lng, r.lat) for r in roads]
+            out = []
+            for group in _connected(geoms):
+                length = sum(geoms[i].length for i in group)
+                r = roads[max(group, key=lambda i: geoms[i].length)]  # 跨区县的路在每个区县各有一条，取最长的
+                score = 0.66 + self._town_bonus(p, r) + self._focus_bonus(focus, r.lng, r.lat)
+                out.append((score, length, Candidate(r.lng, r.lat, "road", score, p, r)))
+            out.sort(key=lambda o: (-o[0], -o[1]))
+            return [c for _, _, c in out[:4]]
         pts = self.store.by_road(p.road, region)
         if pts:
             pts.sort(key=lambda r: (r.road_no_num or 0))
@@ -472,25 +557,31 @@ class Geocoder:
                    for r, _ in hits)
 
     # ------------------------------------------------------------------ 结果
-    def _result(self, c: Candidate, requested: str, admin_ambiguous: bool,
-                competitors: list[Candidate] | None = None) -> dict:
+    def _located(self, c: Candidate) -> tuple[dict, dict, str | None, bool]:
+        """(地址各部分, 各级编码, 命中数据的区划编码, 行政区是否由数据补全)。
+
+        命中要素带有更细的区划编码时，用它补全、校正行政区（“望京SOHO” → 北京市朝阳区）。
+        """
         p = c.parsed
-        competitors = competitors or []
-        # 命中要素带有更细的区划编码时，用它补全/校正行政区（“望京SOHO” → 北京市朝阳区）
         chain_levels = dict(p.chain.levels) if p.chain else {}
-        data_code = c.place.adcode if c.place is not None else c.detail.get("adcode") if c.source == "memory" else None
-        admin_from_data = False
-        if data_code:
-            region = p.region_code
-            if region is None or data_code.startswith(region):
-                admin_from_data = p.district is None
-                chain_levels = self.admin.lineage(data_code)
-        comps = p.components()
-        adcodes = p.adcodes()
+        data_code = c.place.adcode if c.place is not None else \
+            c.detail.get("adcode") if c.source == "memory" or c.precision == "interpolated" else None
+        from_data = False
+        if data_code and (p.region_code is None or data_code.startswith(p.region_code)):
+            from_data = p.district is None
+            chain_levels = self.admin.lineage(data_code)
+        comps, adcodes = p.components(), p.adcodes()
         if chain_levels and (p.chain is None or chain_levels != p.chain.levels):
             view = replace(p, chain=AdminChain(levels=chain_levels, score=p.admin_score), alternatives=[])
             comps.update(view.admin_names())
             adcodes = view.adcodes()
+        return comps, adcodes, data_code, from_data
+
+    def _result(self, c: Candidate, requested: str, admin_ambiguous: bool,
+                competitors: list[Candidate] | None = None) -> dict:
+        p = c.parsed
+        competitors = competitors or []
+        comps, adcodes, data_code, admin_from_data = self._located(c)
         formatted = self._format(comps, c)
         conf = self._confidence(c, requested, admin_ambiguous)
         signals: dict = {}
@@ -553,7 +644,8 @@ class Geocoder:
         if competitors:
             out["alternatives"] = [
                 {"name": x.place.name if x.place else None, "location": {"lng": round(x.lng, 7), "lat": round(x.lat, 7)},
-                 "adcode": x.place.adcode if x.place else None, "address": x.place.address if x.place else None}
+                 "adcode": x.place.adcode if x.place else x.detail.get("adcode"),
+                 "address": (x.place.address if x.place else None) or self._format(self._located(x)[0], x)}
                 for x in competitors]
         return out
 

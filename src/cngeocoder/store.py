@@ -121,12 +121,12 @@ _NCOLS = 14
 
 
 def _region_clause(region: str | None) -> tuple[str, list]:
-    """区县级用等值（可走联合索引），市/省级用前缀匹配。"""
+    """区县级用等值（可走联合索引），市/省级用前缀匹配（有的要素只知道在哪个市，没有区县编码）。"""
     if not region:
         return "", []
     if len(region) >= 6:
         return " AND p.district_code = ?", [region[:6]]
-    return " AND p.district_code LIKE ?", [region + "%"]
+    return " AND p.adcode LIKE ?", [region + "%"]
 
 
 def region_tokens(code: str | None) -> str:

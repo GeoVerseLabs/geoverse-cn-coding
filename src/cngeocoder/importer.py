@@ -20,11 +20,15 @@ import os
 import shutil
 import sqlite3
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING
 
 from .build import PlaceIndexer
 from .dataset import (
+    CodeMap,
     DatasetWriter,
+    KnownNames,
+    check_owner,
     delete_dataset,
     ensure_schema,
     fill_missing_region,
@@ -32,8 +36,11 @@ from .dataset import (
     log_change,
     read_index,
 )
-from .edit import EditError, NotFound, Writer, _change
+from .edit import EditError, Forbidden, NotFound, Regions, Writer, _change, _in_scope
 from .store import SCHEMA_VERSION, file_identity
+
+if TYPE_CHECKING:
+    from .sources.pack import Pack
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +141,7 @@ class ImportSession:
         self.tmp = f"{self.path}.import-{os.getpid()}.tmp"
         self.db: sqlite3.Connection = None  # type: ignore[assignment]  进入 with 后可用
         self.reindex = False  # 改了区划编码，收尾时必须重建全文索引
+        self.recode: CodeMap | None = None  # 更新了区划：导入期间的在线编辑用的还是旧编码，补上时要换算
         self._writers: list[DatasetWriter] = []
 
     # ------------------------------------------------------------ 准备
@@ -253,6 +261,10 @@ class ImportSession:
         w = Writer(db, self.indexer, self.next_id)
         for r in newer:
             c = _change(r)
+            if self.recode:
+                for rec in (c["data"], c["before"]):
+                    if isinstance(rec, dict) and rec.get("adcode"):
+                        rec["adcode"] = self.recode(rec["adcode"])
             try:
                 w.apply(c["op"], c["data"] or {}, c["actor"], c["ts"])
             except NotFound:
@@ -280,9 +292,90 @@ class ImportSession:
 
 
 # ---------------------------------------------------------------------- 导入操作
-def remove_dataset(db_path: str, name: str, actor: str | None = None, report: Report = _silent) -> dict:
+def progress(rows: Iterable, report: Report, stage: str, total: int, start: float = 0.0, span: float = 1.0) -> Iterator:
+    """逐行产出 (序号, 行)，每两千行报告一次进度（取消也在这时生效）。"""
+    n = 0
+    report(stage, start, None)
+    for n, row in enumerate(rows, 1):
+        if n % 2000 == 0:
+            report(stage, start + span * min(1.0, n / max(total, 1)), f"{n:,} 行" + (f" / 共 {total:,} 行" if total else ""))
+        yield n, row
+
+
+def import_pack(db_path: str, path: str, actor: str | None = None, report: Report = _silent,
+                only: Iterable[str] | None = None, regions: Regions = None) -> dict:
+    """导入一个数据包（见 sources/pack.py）。only 限定其中的数据源或数据集名称。"""
+    from .sources import AUTO, BY_KEY
+    from .sources.pack import Pack
+
+    order = {s.key: i for i, s in enumerate(AUTO)}
+    with Pack(path) as pack:
+        wanted = set(only) if only is not None else None
+        sets = [d for d in pack.datasets if wanted is None or d["name"] in wanted or d.get("source") in wanted]
+        if not sets:
+            raise EditError("数据包里没有选中的数据集，包含：" + "、".join(d["name"] for d in pack.datasets))
+        for d in sets:
+            if regions and not _in_scope((d.get("region") or {}).get("adcode"), regions):
+                raise Forbidden(f"{d.get('title') or d['name']} 超出授权的数据范围")
+        # 先更新区划，再导边界，其他数据才能归到正确的乡镇；地点按可信程度排，后导入的遇到附近同名的就跳过
+        sets.sort(key=lambda d: (-1 if d["kind"] == "divisions" else 0 if d["kind"] == "boundaries" else 1,
+                                 order.get(d.get("source"), 99)))
+        total, done = sum(d["rows"] for d in sets) or 1, 0
+        with ImportSession(db_path, report) as s:
+            out = []
+            for d in sets:
+                check_owner(s.db, d["name"], actor, regions)
+                info = {k: v for k, v in d.items() if k not in ("file", "rows", "name", "kind")}
+                info = {**info, "origin": "source", "created_at": pack.manifest.get("created_at")}
+                rows = progress(pack.rows(d), report, f"写入 {d.get('title') or d['name']}", d["rows"], done / total,
+                                d["rows"] / total)
+                src = BY_KEY.get(d.get("source"))
+                known = _known(s, d, pack, src.radius, order[src.key]) if src and src.radius and d.get("bbox") else None
+                stats = _write_set(s, d, rows, info, actor, regions, known)
+                out.append({"name": d["name"], "title": d.get("title"), "kind": d["kind"], **stats})
+                done += d["rows"]
+            return {"datasets": out, "missing": pack.manifest.get("missing") or [], **s.commit()}
+
+
+def _known(s: ImportSession, d: dict, pack: Pack, radius: float, rank: int) -> KnownNames:
+    """用户自己的数据、更可信的公开数据里已经有的地点；同级和更低级别的公开数据不参与比较。"""
+    from .sources import AUTO
+
+    lower = tuple(f"overture-{x.key}-" for i, x in enumerate(AUTO) if i >= rank and x.regional)
+    known = KnownNames(s.db, tuple(d["bbox"]), radius, lower)
+    if d["source"] == "pois":
+        known.settle("overture-landmarks-", (r.get("name") for r in pack.rows(d)))
+    return known
+
+
+def _write_set(s: ImportSession, d: dict, rows: Iterator, info: dict, actor: str | None, regions: Regions,
+               known: KnownNames | None) -> dict:
+    if d["kind"] == "divisions":
+        from .sources import divisions
+
+        s.recode, stats = divisions.update(s.db, [r for _, r in rows], d["name"], info, actor)
+        s.reindex = True
+        s.load_index()
+        return stats
+    w = s.writer(d["name"], regions=regions, by_boundary=True, known=known)
+    for line, r in rows:
+        if d["kind"] == "boundaries":
+            w.add_boundary({"properties": r, "geometry": r.get("geometry")}, simplify=0, line=line)
+        elif d["kind"] == "roads":
+            w.add_road(r, r.get("geometry"), line)
+        else:
+            w.add_point(r, line)
+    stats = w.register(d["kind"], info, actor)
+    if d["kind"] == "boundaries":
+        s.load_index()
+    return stats
+
+
+def remove_dataset(db_path: str, name: str, actor: str | None = None, report: Report = _silent,
+                   regions: Regions = None) -> dict:
     """整体删除一个数据集。"""
     with ImportSession(db_path, report) as s:
+        check_owner(s.db, name, actor, regions)
         gone = delete_dataset(s.db, name, s.indexer.parser)
         log_change(s.db, "dataset.delete", name, {"name": name, "rows": gone["rows"]}, gone, actor)
         return {"deleted": gone, **s.commit()}

@@ -18,13 +18,14 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from urllib.parse import quote
 
 import shapely
 from shapely import STRtree
 from shapely.geometry import mapping
 from shapely.geometry.base import BaseGeometry
 
-from ..admin import LEVEL_CITY, LEVEL_DISTRICT, LEVEL_PROVINCE, LEVEL_TOWN, Admin, AdminIndex
+from ..admin import LEVEL_CITY, LEVEL_DISTRICT, LEVEL_PROVINCE, LEVEL_TOWN, Admin, AdminIndex, is_zone, short_names
 from ..boundary import BoundaryIndex
 from ..build import _uid
 from ..coords import gcj02_to_wgs84
@@ -128,13 +129,13 @@ class Overture:
         out, token = [], ""
         prefix = f"release/{self.release}/theme={THEMES[typ]}/type={typ}/"
         while True:
-            url = f"{BUCKET}/?list-type=2&prefix={urllib_quote(prefix)}" + (f"&continuation-token={token}" if token else "")
+            url = f"{BUCKET}/?list-type=2&prefix={quote(prefix)}" + (f"&continuation-token={token}" if token else "")
             page = self.http.get(url).decode()
             out += re.findall(r"<Key>([^<]+\.parquet)</Key>", page)
             m = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", page)
             if not m:
                 break
-            token = urllib_quote(m.group(1))
+            token = quote(m.group(1))
         if not out:
             raise SourceError(f"Overture 没有版本 {self.release} 的 {typ} 数据（只保留最近两个版本），去掉 --release 用最新版")
         return out
@@ -227,12 +228,6 @@ class Overture:
         return f.read_row_group(rg, columns=list(columns))
 
 
-def urllib_quote(s: str) -> str:
-    from urllib.parse import quote
-
-    return quote(s, safe="")
-
-
 def _intersects(a: BBox, b: BBox) -> bool:
     return a[0] <= b[2] and a[2] >= b[0] and a[1] <= b[3] and a[3] >= b[1]
 
@@ -277,6 +272,7 @@ class Area:
     region: Admin
     polygon: BaseGeometry
     parts: list[tuple[Admin, BaseGeometry]]
+    elsewhere: tuple[str, ...] = ()  # 其他省市的简称
 
     def __post_init__(self) -> None:
         shapely.prepare(self.polygon)
@@ -296,6 +292,7 @@ class Area:
 
 _SUBTYPES = {LEVEL_PROVINCE: ("region",), LEVEL_CITY: ("county", "localadmin"),
              LEVEL_DISTRICT: ("localadmin", "county"), LEVEL_TOWN: ("locality", "localadmin")}
+_ZONE_SUBTYPES = ("localadmin", "county", "locality", "macrohood", "neighborhood")  # 开发区在 OSM 里没有统一的级别
 
 
 def fetch_area(ov: Overture, index: AdminIndex, code: str) -> Area:
@@ -309,12 +306,15 @@ def fetch_area(ov: Overture, index: AdminIndex, code: str) -> Area:
     pad = 0.05 if len(pts) > 3 else 0.3
     bbox = (min(p[0] for p in pts) - pad, min(p[1] for p in pts) - pad,
             max(p[0] for p in pts) + pad, max(p[1] for p in pts) + pad)
+    subtypes = {"region", "county", "localadmin", "locality"}
+    if any(is_zone(a.code) for a in below):
+        subtypes.update(_ZONE_SUBTYPES)
 
     def mainland(t):
         import pyarrow.compute as pc
 
         return pc.and_(pc.and_(pc.equal(t["country"], "CN"), pc.not_equal(pc.fill_null(t["class"], "land"), "maritime")),
-                       pc.is_in(t["subtype"], value_set=_strings("region", "county", "localadmin", "locality")))
+                       pc.is_in(t["subtype"], value_set=_strings(*subtypes)))
 
     shapes: dict[tuple[str, str], list[BaseGeometry]] = {}
     for r in ov.scan("division_area", bbox, ("names", "subtype", "geometry"), mainland, ("country", "class", "subtype")):
@@ -324,7 +324,7 @@ def fetch_area(ov: Overture, index: AdminIndex, code: str) -> Area:
 
     def find(a: Admin, inside: BaseGeometry | None = None) -> BaseGeometry | None:
         """同名的面里取包含该区划中心点的；没有中心点时要求唯一。"""
-        for sub in _SUBTYPES[a.level]:
+        for sub in _ZONE_SUBTYPES if a.level == LEVEL_DISTRICT and is_zone(a.code) else _SUBTYPES[a.level]:
             for name in _name_forms(a.name):
                 cands = shapes.get((sub, name), [])
                 if inside is not None:
@@ -351,12 +351,14 @@ def fetch_area(ov: Overture, index: AdminIndex, code: str) -> Area:
             if town is not None:
                 parts.append((t, town))
     if own is None and parts:
-        own = shapely.union_all([g for a, g in parts if a.level == LEVEL_DISTRICT])
+        own = shapely.union_all([g for a, g in parts if a.level == LEVEL_DISTRICT and not is_zone(a.code)])
     if own is None:
         raise SourceError(f"Overture {ov.release} 里没有找到{region.name}的行政区边界，暂时无法按地区获取")
     if region.level != LEVEL_DISTRICT:
         parts.insert(0, (region, own))
-    return Area(region, own, parts)
+    others = {n for a in index.by_code.values() if a.level <= LEVEL_CITY and not a.virtual and not code.startswith(a.code)
+              for n in short_names(a.name, a.level)}
+    return Area(region, own, parts, tuple(sorted(others)))
 
 
 def _name_forms(name: str) -> list[str]:
@@ -385,7 +387,8 @@ def boundary_rows(area: Area) -> list[dict]:
 # ---------------------------------------------------------------------- 道路
 _ROAD_CLASSES = ("motorway", "trunk", "primary", "secondary", "tertiary", "residential", "living_street",
                  "unclassified", "service", "pedestrian")
-_ROAD_NAME = re.compile(r"(?:路|街|道|巷|弄|胡同|高速|快线|快速|环|线|径|条|里)(?:[东西南北中]段|[一二三四五六七八九十]段)?$")
+_ROAD_NAME = re.compile(r"(?:路|街|道|巷|弄|胡同|高速|快线|快速|环|线|径|条|里|大道[东西南北中])"
+                        r"(?:[东西南北中]段|[一二三四五六七八九十]段)?$")
 _NOT_ROAD = re.compile(r"匝道|停车|车道|通道|步道|栈道|绿道|跑道|赛道|[出入]口|联络线|铁路|地铁|轨道")
 
 
@@ -521,6 +524,8 @@ def building_rows(ov: Overture, area: Area, admin_names: set[str]) -> list[dict]
     return pts.rows(500)
 
 
+# 别的城市的车站、机场标到了本地（昆山的“上海虹桥火车站”），一定是错的
+_TERMINAL = re.compile(r"(?:火车站|高铁站|动车站|客运站|汽车站|机场|航站楼)$")
 _POI_LICENSES = {"CDLA-Permissive-2.0", "Apache-2.0", "CC0-1.0", "CC-BY-4.0"}
 
 
@@ -541,7 +546,7 @@ def poi_rows(ov: Overture, area: Area, admin_names: set[str], min_confidence: fl
         if "AllThePlaces" in origin or not licenses <= _POI_LICENSES:
             continue
         name, alias = names_of(r["names"])
-        if name is None or len(name) > 40:
+        if name is None or len(name) > 40 or (name.startswith(area.elsewhere) and _TERMINAL.search(name)):
             continue
         geom = shapely.from_wkb(r["geometry"])
         if origin == {"Microsoft"}:

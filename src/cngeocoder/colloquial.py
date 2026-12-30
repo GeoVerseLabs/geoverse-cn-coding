@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from .admin import ZONE_NAME
+
 # 繁 → 简：只收地址里常见、且在简体文本中不会出现的繁体字（避免误改“乾县”等简体地名）
 _T2S_PAIRS = (
     "區区縣县鎮镇鄉乡號号樓楼層层廣广東东華华門门灣湾龍龙豐丰雲云寶宝興兴陽阳開开發发園园廈厦場场廠厂莊庄"
@@ -96,12 +98,15 @@ def clean_colloquial(text: str) -> tuple[str, list[str]]:
 _GENERIC = ("中心", "大厦", "广场", "大学", "医院", "公园", "学院", "中学", "小学", "大楼", "商场", "花园", "小区",
             "火车站", "汽车站", "机场", "体育场", "体育馆", "博物馆", "图书馆", "酒店", "宾馆", "市场", "银行",
             "地铁站", "公交站", "客运站", "停车场", "幼儿园", "派出所", "工业区", "工业园", "科技园", "产业园",
-            "购物中心", "服务中心", "步行街", "社区", "路口")
+            "购物中心", "服务中心", "步行街", "社区", "路口", "办公楼", "服务楼", "综合楼", "综合")
 _UNIVERSITY_PREFIX = ("中国",)
+_ZONE_NAME_RE = re.compile(ZONE_NAME)
 
 
 def is_generic(name: str) -> bool:
     """名称是否只剩类别词（火车站、中心大厦、南广场），这类名称不能单独作为匹配依据。"""
+    if _ZONE_NAME_RE.fullmatch(name):
+        return True
     core = name
     for _ in range(3):
         for g in sorted(_GENERIC, key=len, reverse=True):

@@ -27,7 +27,16 @@ from shapely.geometry import shape
 from shapely.geometry.base import BaseGeometry
 
 from . import coords
-from .admin import Admin, AdminIndex, load_admin_aliases, load_admin_csvs, load_alias_csv, native_code, short_names
+from .admin import (
+    LEVEL_DISTRICT,
+    Admin,
+    AdminIndex,
+    load_admin_aliases,
+    load_admin_csvs,
+    load_alias_csv,
+    native_code,
+    short_names,
+)
 from .boundary import BoundaryIndex
 from .colloquial import abbreviations
 from .geo import haversine
@@ -121,6 +130,14 @@ def _transform_geom(geom, src: str):
     if coords.CoordSys.parse(src).base is coords.CoordSys.WGS84:
         return geom
     return shapely.transform(geom, lambda a: coords.to_wgs84_array(a, src))
+
+
+def read_geometry(geometry: dict, src: str) -> BaseGeometry:
+    """GeoJSON 几何 → WGS84 的 shapely 对象。"""
+    try:
+        return _transform_geom(shape(geometry), src)
+    except Exception as e:  # noqa: BLE001 shapely 对非法几何抛的异常类型不统一
+        raise ValueError(f"几何不合法: {e}") from e
 
 
 def _uid(*parts) -> str:
@@ -237,8 +254,8 @@ class PlaceIndexer:
             raise ValueError("道路缺少名称")
         if not geometry:
             raise ValueError("道路缺少几何")
-        geom = _transform_geom(shape(geometry), props.get("coordsys") or self.coordsys)
-        if geom.geom_type not in ("LineString", "MultiLineString"):
+        geom = read_geometry(geometry, _pick(props, "coordsys") or self.coordsys)
+        if geom.geom_type not in ("LineString", "MultiLineString") or geom.is_empty:
             raise ValueError("道路几何应为 LineString / MultiLineString")
         mid = shapely.line_interpolate_point(geom, 0.5, normalized=True) if geom.geom_type == "LineString" \
             else geom.representative_point()
@@ -270,10 +287,7 @@ def read_boundary(feature: dict, index: AdminIndex, coordsys: str = "wgs84",
         if found is None or found.name != name or (len(chains) > 1 and chains[0].score - chains[1].score < 0.05):
             raise ValueError(f"认不出行政区（编码 {raw or '无'}，名称 {name or '无'}）")
         a = found
-    try:
-        geom = _transform_geom(shape(feature["geometry"]), props.get("coordsys") or coordsys)
-    except Exception as e:  # noqa: BLE001 shapely 对非法几何抛的异常类型不统一
-        raise ValueError(f"几何不合法: {e}") from e
+    geom = read_geometry(feature["geometry"], _pick(props, "coordsys") or coordsys)
     if geom.geom_type not in ("Polygon", "MultiPolygon") or geom.is_empty:
         raise ValueError("边界几何应为 Polygon / MultiPolygon")
     if simplify:
@@ -374,6 +388,10 @@ class Builder:
         self._load_centroids(inp.centroids)
         if kept:
             boundaries.update(kept.boundaries(index))
+        for a in admins:  # 不设区的地级市（东莞、中山、儋州）下面有一个同名的“区县”，沿用市的中心点
+            up = self.by_code.get(a.parent or "")
+            if a.lng is None and a.level == LEVEL_DISTRICT and up is not None and up.name == a.name:
+                a.lng, a.lat = up.lng, up.lat
         self.stats["admin_with_coord"] = sum(1 for a in admins if a.lng is not None)
         db.executemany("INSERT INTO admin VALUES (?,?,?,?,?,?,?)",
                        [(a.code, a.name, a.level, a.parent, a.lng, a.lat, boundaries.get(a.code)) for a in admins])

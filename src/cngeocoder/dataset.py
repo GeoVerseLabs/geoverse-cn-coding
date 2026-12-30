@@ -20,7 +20,7 @@ from typing import Any
 from .admin import LEVEL_TOWN, Admin, AdminIndex
 from .boundary import BoundaryIndex
 from .build import PlaceIndexer, _pick, aggregate_memory, common_tokens, fill_center, read_boundary
-from .edit import EditError, NotFound, Regions, Writer, _in_scope
+from .edit import EditError, Forbidden, NotFound, Regions, Writer, _in_scope
 from .geo import haversine
 from .parser import AddressParser
 from .store import DATASET_SCHEMA, SCHEMA_VERSION, region_tokens
@@ -181,6 +181,18 @@ def _drop_items(db: sqlite3.Connection, name: str, parser: AddressParser) -> int
     return len(memory) + len(bounds)
 
 
+def check_owner(db: sqlite3.Connection, name: str, actor: str | None, regions: Regions) -> None:
+    """区域管理员只能更新、删除自己导入的数据集：别人的数据集可能包含授权范围外的要素。"""
+    if not regions:
+        return
+    ensure_schema(db)
+    row = db.execute("SELECT actor FROM dataset WHERE name = ?", (name,)).fetchone()
+    if row is None and db.execute("SELECT 1 FROM place WHERE source = ? LIMIT 1", (name,)).fetchone():
+        raise Forbidden(f"“{name}”是建库时导入的数据，只有全局管理员可以更改")
+    if row is not None and row[0] != actor:
+        raise Forbidden(f"数据集“{name}”由其他人导入，只有全局管理员可以更改")
+
+
 def delete_dataset(db: sqlite3.Connection, name: str, parser: AddressParser) -> dict:
     """整体删除一个数据集（或某个建库文件带来的全部要素），包括其中在线改过的。返回删除前的登记信息。"""
     if name == MANUAL:
@@ -199,22 +211,32 @@ def delete_dataset(db: sqlite3.Connection, name: str, parser: AddressParser) -> 
 
 
 class KnownNames:
-    """一个范围内已有地点的名称和位置，用来判断“附近是不是已经有同名的地点”。"""
+    """一个范围内已有地点的名称和位置，用来判断“是不是已经有这个地点了”：附近有同名的就算。"""
 
     def __init__(self, db: sqlite3.Connection, bbox: tuple[float, float, float, float], radius: float,
                  skip_sources: tuple[str, ...] = ()):
         self.radius = radius
-        self.names: dict[str, list[tuple[float, float]]] = {}
+        self.names: dict[str, list[tuple[float, float, str]]] = {}
+        self.settled: set[str] = set()
         rows = db.execute("SELECT p.source, p.name, p.alias, p.lng, p.lat FROM place_rtree r JOIN place p ON p.id = r.id "
                           "WHERE r.max_lng >= ? AND r.min_lng <= ? AND r.max_lat >= ? AND r.min_lat <= ? "
                           "AND p.kind = 'poi' AND p.name IS NOT NULL", (bbox[0], bbox[2], bbox[1], bbox[3]))
         for source, name, alias, lng, lat in rows:
             if not (source or "").startswith(skip_sources):
                 for n in (name, *(alias or "").split("|")):
-                    self.names.setdefault(n, []).append((lng, lat))
+                    self.names.setdefault(n, []).append((lng, lat, source or ""))
 
-    def near(self, name: str | None, lng: float, lat: float) -> bool:
-        return any(haversine(lng, lat, x, y) <= self.radius for x, y in self.names.get(name or "", ()))
+    def settle(self, source: str, names: Iterable[str | None]) -> None:
+        """新的一批里只有一条、更可靠的来源（名称前缀为 source）里也只有一处的，当成同一个地点，相距再远也以已有的为准。
+
+        商业地点来自用户签到、商家填报，“南山公园”会标到几公里外；连锁店在一批里有很多条，不受影响。
+        """
+        self.settled = {n for n, k in Counter(names).items()
+                        if k == 1 and n and sum(s.startswith(source) for *_, s in self.names.get(n, ())) == 1}
+
+    def has(self, name: str | None, lng: float, lat: float) -> bool:
+        return name in self.settled or any(haversine(lng, lat, x, y) <= self.radius
+                                           for x, y, _ in self.names.get(name or "", ()))
 
 
 class DatasetWriter:
@@ -267,7 +289,7 @@ class DatasetWriter:
         place = rec[0]
         if not place[2] and not place[4]:
             return self.skip(line, "没有名称也没有门牌号", label)
-        if self.known is not None and self.known.near(place[2], place[9], place[10]):
+        if self.known is not None and self.known.has(place[2], place[9], place[10]):
             self.count["duplicates"] += 1
             return
         self._push(rec, line, label)
@@ -319,13 +341,13 @@ class DatasetWriter:
         self.count["written"] += len(rows)
 
     # ------------------------------------------------------------ 确认结果、边界
-    def add_memory(self, rows: Iterable[dict], coordsys: str) -> None:
-        """地址写法 → 确认坐标。在线改过、删过的写法以人工为准。"""
+    def add_memory(self, rows: Iterable[tuple[int, dict]], coordsys: str) -> None:
+        """地址写法 → 确认坐标，rows 是 (行号, 行)。在线改过、删过的写法以人工为准。"""
         parser = self.indexer.parser
         edited = edited_memory(self.db, parser)
 
         def checked():
-            for line, row in enumerate(rows, 1):
+            for line, row in rows:
                 self.count["rows"] += 1
                 address = _pick(row, "address")
                 try:

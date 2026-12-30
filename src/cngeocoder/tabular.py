@@ -19,7 +19,7 @@ import re
 import unicodedata
 import zipfile
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from xml.etree import ElementTree
@@ -74,7 +74,7 @@ FIELDS: dict[str, Field] = {f.key: f for f in (
 # 各类数据用到的字段与必需条件
 KIND_FIELDS = {
     "places": ("name", "alias", "address", "province", "city", "district", "road", "road_no", "lng", "lat", "location",
-               "coordsys", "adcode", "uid", "kind", "weight"),
+               "coordsys", "adcode", "uid", "kind", "weight", "geometry"),
     "roads": ("name", "adcode", "uid", "coordsys", "weight", "geometry"),
     "boundaries": ("name", "adcode", "province", "city", "district", "coordsys", "geometry"),
     "memory": ("address", "province", "city", "district", "lng", "lat", "location", "coordsys", "count"),
@@ -170,7 +170,7 @@ def split_location(v: Any) -> tuple[float, float] | None:
 
 
 def canonical(values: dict, mapping: dict[str, str]) -> dict:
-    """按映射取出字段；没有映射到的列丢弃。经纬度统一成 lng / lat 两个数值。"""
+    """按映射取出字段；没有映射到的列丢弃。经纬度统一成 lng / lat 两个数值，写反了的对调过来。"""
     row = {}
     for key, col in mapping.items():
         v = values.get(col)
@@ -185,6 +185,9 @@ def canonical(values: dict, mapping: dict[str, str]) -> dict:
     for k in ("lng", "lat"):
         if k in row:
             row[k] = number(row[k])
+    lng, lat = row.get("lng"), row.get("lat")
+    if lng is not None and lat is not None and 3 < lng < 54 and 73 < lat < 136:
+        row["lng"], row["lat"] = lat, lng
     return row
 
 
@@ -558,12 +561,22 @@ def open_table(path: str, filename: str | None = None, sheet: str | None = None,
     return t
 
 
-def guess_kind(t: Table, mapping: dict[str, str]) -> str:
-    """数据类型：面 → 边界，线 → 道路，其余按地点处理。"""
-    kinds = " ".join(t.geometry_types)
-    if "Polygon" in kinds:
-        return "boundaries"
-    if "LineString" in kinds:
+_WKT_TYPE = re.compile(r"(?:SRID=\d+;)?\s*(?:MULTI)?(POINT|LINESTRING|POLYGON)|\"type\"\s*:\s*\"(?:Multi)?(Point|LineString|Polygon)", re.I)
+
+
+def guess_kind(t: Table, mapping: dict[str, str], is_region: Callable[[str], bool] = lambda _: False) -> str:
+    """数据类型：线 → 道路；面带区划编码、或名称多半是行政区的 → 边界，否则是小区、园区这类面状地点。
+
+    几何可以来自 GeoJSON，也可以是表格里的一列 WKT / GeoJSON 文本。
+    """
+    kinds, sample = " ".join(t.geometry_types).upper(), t.sample(50)
+    if not kinds and "geometry" in mapping:
+        found = (_WKT_TYPE.match(str(v.get(mapping["geometry"]) or "").lstrip(" {")) for _, v, _ in sample)
+        kinds = " ".join((m.group(1) or m.group(2)).upper() for m in found if m)
+    if "POLYGON" in kinds:
+        names = [str(v[mapping["name"]]) for _, v, _ in sample if v.get(mapping.get("name", ""))]
+        return "boundaries" if "adcode" in mapping or sum(map(is_region, names)) * 2 > len(names) else "places"
+    if "LINESTRING" in kinds:
         return "roads"
     if "count" in mapping and "address" in mapping and "name" not in mapping:
         return "memory"
