@@ -63,7 +63,7 @@ class Pack:
             manifest = json.loads(self.zip.read("manifest.json"))
         except (zipfile.BadZipFile, KeyError, ValueError, OSError) as e:
             raise EditError("不是有效的数据包（应为 cngeocoder fetch 生成的 .zip 文件）") from e
-        if manifest.get("format") != FORMAT:
+        if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
             raise EditError("不是 cngeocoder 数据包")
         if manifest.get("version") != VERSION:
             raise EditError(f"数据包格式版本是 {manifest.get('version')}，当前程序支持 {VERSION}，请用相同版本的程序生成")
@@ -72,9 +72,8 @@ class Pack:
         self.manifest = manifest
         self.datasets: list[dict] = manifest.get("datasets") or []
         files = set(self.zip.namelist())
-        for d in self.datasets:
-            if d.get("kind") not in KINDS or d.get("file") not in files or not _NAME.fullmatch(str(d.get("name"))):
-                raise EditError(f"数据包清单有误: {d.get('name')}")
+        if not isinstance(self.datasets, list) or not all(_valid(d) and d["file"] in files for d in self.datasets):
+            raise EditError("数据包清单有误，请用 cngeocoder fetch 重新生成")
         if not self.datasets:
             raise EditError("数据包里没有数据")
 
@@ -89,9 +88,20 @@ class Pack:
             while line := f.readline(MAX_RECORD):
                 if line.strip():
                     try:
-                        yield json.loads(line)
-                    except ValueError as e:
-                        raise EditError(f"数据包内容损坏: {dataset['name']}") from e
+                        row = json.loads(line)
+                    except (ValueError, RecursionError):
+                        row = None
+                    if not isinstance(row, dict):
+                        raise EditError(f"数据包内容损坏: {dataset['name']}")
+                    yield row
+
+
+def _valid(d) -> bool:
+    """清单里一个数据集的必要信息是否齐全。"""
+    return (isinstance(d, dict) and d.get("kind") in KINDS and _NAME.fullmatch(str(d.get("name"))) is not None
+            and isinstance(d.get("file"), str) and isinstance(d.get("rows"), int)
+            and isinstance(d.get("region") or {}, dict)
+            and (d.get("bbox") is None or len(d["bbox"]) == 4 and all(isinstance(v, (int, float)) for v in d["bbox"])))
 
 
 def is_pack(path: str) -> bool:

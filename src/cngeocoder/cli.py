@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import sqlite3
 import sys
 
 
@@ -54,7 +55,6 @@ def cmd_build(args) -> int:
 def _back_up(path: str, edits_given: bool) -> None:
     """旧数据文件里有导入的数据或在线编辑、又没有要求保留时，重建会把它们丢掉：先把旧文件留一份。"""
     import shutil
-    import sqlite3
 
     db = sqlite3.connect(f"file:{os.path.abspath(path)}?mode=ro", uri=True)
     try:
@@ -291,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         return args.func(args)
-    except ValueError as e:  # 输入有误（EditError 等）：给出原因，不打印堆栈
+    except (ValueError, OSError, sqlite3.DatabaseError) as e:  # 输入有误、文件读写失败：给出原因，不打印堆栈
         print(f"错误：{e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

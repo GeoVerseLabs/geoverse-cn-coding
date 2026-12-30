@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import json
@@ -271,22 +272,30 @@ class PlaceIndexer:
         return place, (pid, region_tokens(code), index_text(name), ""), (pid, minx, maxx, miny, maxy)
 
 
+def match_region(props: dict, index: AdminIndex) -> Admin | None:
+    """一行数据指的是哪个行政区：优先按区划编码认；没有编码时按名称认，重名且判断不了的返回 None。"""
+    raw = _pick(props, "adcode")
+    if raw is not None:
+        with contextlib.suppress(ValueError):
+            if a := index.by_code.get(native_code(raw)):
+                return a
+    name = str(_pick(props, "name") or "").strip()
+    chains = index.resolve(_region_text(props, name), top=2) if name else []
+    found = chains[0].finest if chains else None
+    if found is None or found.name != name or (len(chains) > 1 and chains[0].score - chains[1].score < 0.05):
+        return None
+    return found
+
+
 def read_boundary(feature: dict, index: AdminIndex, coordsys: str = "wgs84",
                   simplify: float = 0.0001) -> tuple[Admin, BaseGeometry]:
-    """边界要素 → (行政区, WGS84 面)。优先按区划编码认；没有编码时按名称认，重名且判断不了的不收。"""
+    """边界要素 → (行政区, WGS84 面)。"""
     props = feature.get("properties") or {}
     if not feature.get("geometry"):
         raise ValueError("缺少几何")
-    raw, a = _pick(props, "adcode"), None
-    if raw is not None:
-        a = index.by_code.get(native_code(raw))
+    a = match_region(props, index)
     if a is None:
-        name = str(_pick(props, "name") or "").strip()
-        chains = index.resolve(_region_text(props, name), top=2) if name else []
-        found = chains[0].finest if chains else None
-        if found is None or found.name != name or (len(chains) > 1 and chains[0].score - chains[1].score < 0.05):
-            raise ValueError(f"认不出行政区（编码 {raw or '无'}，名称 {name or '无'}）")
-        a = found
+        raise ValueError("认不出对应的行政区")
     geom = read_geometry(feature["geometry"], _pick(props, "coordsys") or coordsys)
     if geom.geom_type not in ("Polygon", "MultiPolygon") or geom.is_empty:
         raise ValueError("边界几何应为 Polygon / MultiPolygon")
@@ -459,7 +468,7 @@ class Builder:
                     a, geom = read_boundary(f, index, self.inp.coordsys, self.inp.simplify)
                 except ValueError as e:
                     self.stats["boundary_skipped"] = self.stats.get("boundary_skipped", 0) + 1
-                    log.debug("skip boundary in %s: %s", path, e)
+                    log.debug("skip boundary in %s: %s（%s）", path, e, f.get("properties"))
                     continue
                 fill_center(a, geom)
                 out[a.code] = shapely.to_wkb(geom)

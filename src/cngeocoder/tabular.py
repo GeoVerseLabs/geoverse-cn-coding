@@ -10,14 +10,17 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import csv
 import gzip
 import io
 import json
+import math
 import os
 import re
 import unicodedata
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -129,6 +132,11 @@ def guess_mapping(columns: list[str], samples: list[dict]) -> dict[str, str]:
 def guess_coordsys(columns: list[str], mapping: dict[str, str]) -> str | None:
     """列名里写明的坐标系，如“经度(GCJ02)”“高德经度”“bd_lng”。"""
     text = " ".join(mapping[k] for k in ("lng", "lat", "location") if k in mapping)
+    return coordsys_in(text)
+
+
+def coordsys_in(text: str) -> str | None:
+    """文字里提到的坐标系：“GCJ-02”“火星坐标”“高德”“百度”“GPS”等。"""
     return next((cs for cs, rx in _COORDSYS_HINTS if rx.search(text)), None)
 
 
@@ -139,15 +147,14 @@ _SPLIT = re.compile(r"[,，;；|、\s]+")
 
 
 def number(v: Any) -> float | None:
-    """坐标数值：接受全角数字、度分秒写法。"""
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return float(v)
-    s = unicodedata.normalize("NFKC", str(v or "")).strip()
+    """坐标数值：接受全角数字、度分秒写法。不是数、无穷大的返回 None。"""
+    plain = isinstance(v, (int, float)) and not isinstance(v, bool)
     try:
-        return float(s)
-    except ValueError:
+        x = float(v if plain else unicodedata.normalize("NFKC", str(v)).strip())
+        return x if math.isfinite(x) else None
+    except (ValueError, OverflowError):
         pass
-    m = _DMS.match(str(v or ""))
+    m = _DMS.match(str(v))
     if not m:
         return None
     d, mi, sec = (float(x or 0) for x in m.groups())
@@ -169,12 +176,26 @@ def split_location(v: Any) -> tuple[float, float] | None:
     return (b, a) if a < 60 < b else (a, b)
 
 
+_NOT_TEXT = ("lng", "lat", "location", "weight", "count", "geometry")  # 其余字段都按文字处理
+
+
+def _text(v: Any) -> str | None:
+    """文字字段的值。JSON 里可能写成数字（编号、区划编码）；对象、列表、布尔值当成没有。"""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip() if isinstance(v, (str, int, float)) and not isinstance(v, bool) else None
+
+
 def canonical(values: dict, mapping: dict[str, str]) -> dict:
     """按映射取出字段；没有映射到的列丢弃。经纬度统一成 lng / lat 两个数值，写反了的对调过来。"""
     row = {}
     for key, col in mapping.items():
         v = values.get(col)
-        if isinstance(v, str):
+        if key == "alias" and isinstance(v, list):
+            v = "|".join(filter(None, map(_text, v)))
+        elif key not in _NOT_TEXT:
+            v = _text(v)
+        elif isinstance(v, str):
             v = v.strip()
         if v not in (None, ""):
             row[key] = v
@@ -202,7 +223,10 @@ class _Limited(io.RawIOBase):
         return True
 
     def readinto(self, b) -> int:
-        data = self.f.read(len(b))
+        try:
+            data = self.f.read(len(b))
+        except (EOFError, OSError, zlib.error) as e:
+            raise EditError("压缩文件（.gz）损坏或不完整") from e
         self.left -= len(data)
         if self.left < 0:
             raise EditError(f"文件解压后超过 {MAX_UNPACKED >> 30} GB，请拆分后导入")
@@ -245,12 +269,14 @@ class Table:
             if not isinstance(obj, dict):
                 raise EditError(f"第 {i} 条不是对象：每条记录应是 {{列名: 值}}")
             if obj.get("type") == "Feature":
-                g = obj.get("geometry")
-                props = _flatten(obj.get("properties") or {})
-                if g and g.get("type") == "Point":
-                    props["lng"], props["lat"] = g["coordinates"][:2]
+                g, props = (v if isinstance(v, dict) else {} for v in (obj.get("geometry"), obj.get("properties")))
+                props = _flatten(props)
+                if g.get("type") == "Point":
+                    xy = g.get("coordinates")
+                    if isinstance(xy, list) and len(xy) >= 2:
+                        props["lng"], props["lat"] = xy[:2]
                     g = None
-                yield i, props, g
+                yield i, props, g or None
             else:
                 yield i, _flatten(obj), None
 
@@ -284,7 +310,7 @@ class Table:
                     if line:
                         try:
                             yield json.loads(line)
-                        except json.JSONDecodeError as e:
+                        except (json.JSONDecodeError, RecursionError) as e:
                             raise EditError(f"第 {i} 行不是合法的 JSON") from e
             else:
                 yield from _iter_json(f)
@@ -324,6 +350,8 @@ def _iter_json(f: io.TextIOBase) -> Iterator[Any]:
                     yield json.loads(buf)  # 单个对象
                 except json.JSONDecodeError as e:
                     raise EditError(f"不是合法的 JSON：第 {e.lineno} 行第 {e.colno} 个字符附近有语法错误") from e
+                except RecursionError as e:
+                    raise EditError("不是合法的 JSON：嵌套过深") from e
                 return
             buf += more
             if len(buf) > MAX_RECORD:
@@ -359,6 +387,8 @@ def _iter_json(f: io.TextIOBase) -> Iterator[Any]:
                 raise EditError(f"第 {n} 条记录过大，或者格式有误") from e
             step = min(step * 2, 16 << 20)  # 单条很大时成倍续读，避免反复解析
             continue
+        except RecursionError as e:
+            raise EditError(f"第 {n} 条记录嵌套过深") from e
         yield obj
         pos, step, n = end, 1 << 20, n + 1
 
@@ -368,16 +398,21 @@ _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 
 
-def _xlsx(path: str) -> zipfile.ZipFile:
+@contextlib.contextmanager
+def _xlsx(path: str) -> Iterator[zipfile.ZipFile]:
     try:
         z = zipfile.ZipFile(path)
     except zipfile.BadZipFile as e:
-        raise EditError("不是合法的 .xlsx 文件（老格式 .xls 请先在 Excel 里另存为 .xlsx 或 CSV）") from e
-    if sum(i.file_size for i in z.infolist()) > MAX_UNPACKED:
-        raise EditError(f"文件解压后超过 {MAX_UNPACKED >> 30} GB，请拆分后导入")
-    if "xl/workbook.xml" not in z.namelist():
-        raise EditError("不是 Excel 工作簿（.xlsx）")
-    return z
+        raise EditError("不是合法的 .xlsx 文件（老格式 .xls、加了密码的文件，请先在 Excel 里另存为普通的 .xlsx 或 CSV）") from e
+    with z:
+        if sum(i.file_size for i in z.infolist()) > MAX_UNPACKED:
+            raise EditError(f"文件解压后超过 {MAX_UNPACKED >> 30} GB，请拆分后导入")
+        if "xl/workbook.xml" not in z.namelist():
+            raise EditError("不是 Excel 工作簿（.xlsx）")
+        try:
+            yield z
+        except (KeyError, zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ElementTree.ParseError) as e:
+            raise EditError("Excel 文件损坏或不完整，请在 Excel 里打开后另存一份再试") from e
 
 
 def _xlsx_sheets(z: zipfile.ZipFile) -> dict[str, str]:
@@ -430,7 +465,8 @@ def _xlsx_rows(path: str, sheet: str | None) -> Iterator[tuple[int, list[str]]]:
                     continue
                 if el.tag != _NS + "row":
                     continue
-                line = int(el.get("r") or line + 1)
+                r = el.get("r") or ""
+                line = int(r) if r.isdecimal() else line + 1
                 cells: list[str] = []
                 for c in el.findall(_NS + "c"):
                     i = _col_index(c.get("r")) if c.get("r") else len(cells)
@@ -441,7 +477,7 @@ def _xlsx_rows(path: str, sheet: str | None) -> Iterator[tuple[int, list[str]]]:
                     elif v is None or v.text is None or t == "e":
                         text = ""
                     elif t == "s":
-                        text = shared[int(v.text)]
+                        text = shared[int(v.text)] if v.text.isdecimal() and int(v.text) < len(shared) else ""
                     else:
                         text = _plain_number(v.text) if t in (None, "n") else v.text
                     if i > 16384:
@@ -455,10 +491,8 @@ def _xlsx_rows(path: str, sheet: str | None) -> Iterator[tuple[int, list[str]]]:
 
 def _plain_number(s: str) -> str:
     """Excel 对很大或很小的数用科学计数法存（1.1010800100000001E11），还原成平常写法；其余原样保留。"""
-    if "E" not in s and "e" not in s:
-        return s
-    x = float(s)
-    return str(int(round(x))) if abs(x) >= 1e6 else repr(x)
+    x = number(s) if "E" in s or "e" in s else None
+    return s if x is None else str(int(round(x))) if abs(x) >= 1e6 else repr(x)
 
 
 # ---------------------------------------------------------------------- 打开
@@ -549,7 +583,7 @@ def open_table(path: str, filename: str | None = None, sheet: str | None = None,
     for _, values, g in t.sample():
         cols.update(dict.fromkeys(values))
         if g:
-            types[g.get("type")] += 1
+            types[str(g.get("type") or "")] += 1
     if t.format in ("json", "jsonl"):
         first = next(iter(t._objects()), None)
         feature = isinstance(first, dict) and first.get("type") == "Feature"

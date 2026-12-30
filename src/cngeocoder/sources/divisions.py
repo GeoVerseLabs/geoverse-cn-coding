@@ -23,10 +23,12 @@ from dataclasses import dataclass, field, replace
 
 from ..admin import ETHNIC_GROUPS, LEVEL_CITY, LEVEL_DISTRICT, LEVEL_TOWN, Admin, AdminIndex, native_code, short_names
 from ..dataset import CodeMap, read_admins, register, town_key
+from ..edit import EditError
 from .http import Http, SourceError
 
 URL = "https://raw.githubusercontent.com/nbsetsail/real-china-division/main/"
 _ABOLISHED = re.compile(r"[（(].*撤.*[)）]")
+_CODE_BY_LEVEL = {1: r"\d{2}", LEVEL_CITY: r"\d{4}", LEVEL_DISTRICT: r"\d{6}", LEVEL_TOWN: r"\d{9}"}  # 各级的原生编码
 
 
 # ---------------------------------------------------------------------- 获取
@@ -249,6 +251,9 @@ def update(db: sqlite3.Connection, rows: list[dict], name: str, info: dict, acto
 
     返回 (编码换算函数, 统计)。调用方之后要重新加载区划词典、重建全文索引。
     """
+    if not all(re.fullmatch(_CODE_BY_LEVEL.get(r.get("level"), "-"), str(r.get("code"))) and isinstance(r.get("name"), str)
+               for r in rows):
+        raise EditError("区划名录内容有误，没有更新")
     old = read_admins(db)
     p = plan(old, rows)
     aliases = [(a, native_code(c), k) for a, c, k in db.execute("SELECT alias, code, kind FROM admin_alias")]

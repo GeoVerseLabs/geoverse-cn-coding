@@ -8,20 +8,21 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import statistics
 from collections import Counter
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import shapely
 from shapely.geometry import mapping, shape
+from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
 
 from . import coords
 from .admin import AdminIndex
-from .build import PlaceIndexer, _region_text
+from .build import PlaceIndexer, _region_text, match_region
 from .dataset import KIND_NAMES, MANUAL, check_owner
 from .edit import EditError, Regions, region_conflict
 from .geo import haversine
@@ -31,6 +32,7 @@ from .tabular import (
     KIND_FIELDS,
     Table,
     canonical,
+    coordsys_in,
     guess_coordsys,
     guess_kind,
     guess_mapping,
@@ -38,13 +40,15 @@ from .tabular import (
     open_table,
 )
 
-KINDS = tuple(KIND_FIELDS)
 MODES = {"replace": "整体替换：删除这个数据集的旧数据，写入文件里的全部行",
          "merge": "增量：按编号更新已有的行、加入新的行，不删除旧数据"}
 COORDSYS_NAMES = {"wgs84": "WGS84（GPS、OpenStreetMap）", "gcj02": "GCJ-02（高德、腾讯、国内谷歌地图）",
                   "bd09": "BD-09（百度地图）", "cgcs2000": "CGCS2000（天地图、测绘部门）"}
 DEFAULT_WEIGHT = 5  # 用户自己的数据在名称同样匹配时优先于公开数据（权重 0–2）
 _CHECK_ROWS = 2000
+_MAX_NAME, _MAX_ADDRESS = 200, 500  # 与管理 API 的上限一致
+_PROJECTED = "坐标不是经纬度，看起来是投影坐标（米）。请先在 QGIS 等软件里转换成经纬度再导入"
+_GEOMETRY = {"roads": ("LineString", "线"), "boundaries": ("Polygon", "面")}
 _BAD_NAME = re.compile(r"""[\x00-\x1f/\\?#%&<>"'|]""")
 
 
@@ -81,7 +85,7 @@ class FileSpec:
             regions = {a.name for a in index.by_code.values()}
             kind = guess_kind(t, found, lambda name: name.strip() in regions)
         if kind not in KIND_FIELDS:
-            raise EditError(f"数据类型只能是 {'、'.join(f'{k}（{KIND_NAMES[k]}）' for k in KINDS)}")
+            raise EditError(f"数据类型只能是 {'、'.join(f'{k}（{KIND_NAMES[k]}）' for k in KIND_FIELDS)}")
         if kind == "roads" and "name" not in found and "name" not in given and "road" in found:
             found["name"] = found.pop("road")
         return t, kind, {k: c for k, c in found.items() if k in KIND_FIELDS[kind]}
@@ -122,6 +126,20 @@ def _geometry(value, given: dict | None) -> dict | None:
         raise ValueError("几何不是合法的 WKT 或 GeoJSON") from e
 
 
+def _shape(geometry: dict) -> BaseGeometry:
+    try:
+        geom = shape(geometry)
+    except Exception as e:  # noqa: BLE001 shapely 对非法几何抛的异常类型不统一
+        raise ValueError("几何格式有误") from e
+    if geom.is_empty:
+        raise ValueError("几何是空的")
+    if not all(map(math.isfinite, geom.bounds)):
+        raise ValueError("几何里有无效的坐标")
+    if max(map(abs, geom.bounds[::2])) > 180 or max(map(abs, geom.bounds[1::2])) > 90:
+        raise ValueError(_PROJECTED)
+    return geom
+
+
 @dataclass
 class Reader:
     """按设置把文件里的行转成可以写入的记录。预检与导入共用，保证看到的就是会写入的。"""
@@ -137,20 +155,22 @@ class Reader:
             m = {**m, "lng": "lng", "lat": "lat"}  # GeoJSON 点要素的坐标
         row = canonical(values, m)
         geometry = _geometry(row.pop("geometry", None), geometry)
-        row.setdefault("coordsys", self.coordsys or "wgs84")
+        geom = _shape(geometry) if geometry is not None else None
+        system = row.get("coordsys") or self.coordsys or "wgs84"
+        row["coordsys"] = coords.CoordSys.parse(coordsys_in(system) or system).value  # 逐行写的认不出时，这一行跳过
+        if len(row.get("name", "")) > _MAX_NAME or len(row.get("address", "")) > _MAX_ADDRESS:
+            raise ValueError("名称或地址过长，可能是引号、分隔符错位")
         if "uid" in row:
             row["uid"] = f"{self.name}:{row['uid']}"
         if self.kind == "places":
-            if geometry is not None and row.get("lng") is None:  # 面、线状的地点取形状内的一个点
-                p = shape(geometry).representative_point()
+            if geom is not None and row.get("lng") is None:  # 面、线状的地点取形状内的一个点
+                p = geom.representative_point()
                 row["lng"], row["lat"] = p.x, p.y
-            row.setdefault("weight", DEFAULT_WEIGHT)
-            try:
-                float(row["weight"])
-            except (TypeError, ValueError):
-                row["weight"] = DEFAULT_WEIGHT
+            weight = number(row.get("weight"))
+            row["weight"] = DEFAULT_WEIGHT if weight is None else weight
         elif self.kind == "memory":
             row["address"] = _region_text(row, row.get("address")) if row.get("address") else None
+            row["count"] = max(1.0, number(row.get("count")) or 1)
         return row, geometry
 
 
@@ -185,12 +205,17 @@ def inspect(spec: FileSpec, indexer: PlaceIndexer, db: sqlite3.Connection, regio
             more = True
             break
         rows.append((line, values))
+        if any("\ufffd" in v for v in values.values() if isinstance(v, str)):
+            issues.add("warning", "有无法识别的字符，文件可能不是用 UTF-8 或 GBK 保存的，请另存为 UTF-8 再导入", line)
         try:
             row, geom = reader(values, geom)
         except ValueError as e:
-            issues.add("warning", f"{e}，将跳过", line)
+            wrong = str(e) == _PROJECTED
+            issues.add("error" if wrong else "warning", str(e) if wrong else f"{e}，将跳过", line)
             continue
         parsed.append((line, row, geom))
+        if "coordsys" in found and values.get(found["coordsys"]) in (None, ""):
+            issues.add("warning", f"“{found['coordsys']}”是空的，按 {row['coordsys'].upper()} 处理", line)
         if row.get("lng") is not None and "lng" in found and number(values.get(found["lng"])) == row["lat"]:
             issues.add("info", "经度和纬度写反了，导入时自动对调", line)
     if not rows:
@@ -267,12 +292,16 @@ def _check_rows(kind: str, found: dict, parsed: list, system: str | None, indexe
         if not located:
             if g is None:
                 issues.add("warning", "缺少几何，将跳过", line)
+            elif not str(g.get("type")).endswith(_GEOMETRY[kind][0]):
+                issues.add("warning", f"几何不是{_GEOMETRY[kind][1]}，将跳过", line)
+            elif kind == "boundaries" and match_region(r, indexer.index) is None:
+                issues.add("warning", "认不出对应的行政区，将跳过。优先按区划编码对应，没有编码时按名称", line)
             continue
         lng, lat = r.get("lng"), r.get("lat")
         if lng is None or lat is None:
             issues.add("warning", "没有坐标或坐标格式无法识别，将跳过", line)
         elif abs(lng) > 180 or abs(lat) > 90:
-            issues.add("error", "坐标不是经纬度，看起来是投影坐标（米）。请先在 QGIS 等软件里转换成经纬度再导入", line)
+            issues.add("error", _PROJECTED, line)
         elif coords.out_of_china(lng, lat):
             issues.add("warning", "坐标在中国范围以外", line)
         elif i < 300 and (system or r.get("coordsys")):  # 地址写的行政区和坐标是否一致，抽查前面若干行
@@ -439,8 +468,3 @@ def import_file(db_path: str, spec: FileSpec, actor: str | None = None, report: 
             raise EditError(f"没有可以写入的行（{why}），数据没有改动")
         return {"datasets": [{"name": name, "title": name, "kind": kind, "coordsys": system, **stats}], **s.commit()}
 
-
-def fields_help(kinds: Iterable[str] = KINDS) -> dict:
-    """各类数据可用的字段及自动识别的列名，供文档和界面使用。"""
-    return {k: [{"key": f, "label": FIELDS[f].label, "names": list(FIELDS[f].names[:6])} for f in KIND_FIELDS[k]]
-            for k in kinds}
